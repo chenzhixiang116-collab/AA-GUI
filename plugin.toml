@@ -23,8 +23,6 @@ optional = [
   "secrets",
   "clipboard",
   "editor.write",
-  "process:claude",
-  "process:codex",
 ]
 
 [capabilities.reasons]
@@ -37,8 +35,6 @@ optional = [
 "secrets" = "Store the API key in the OS keychain; the plugin never reads it back."
 "clipboard" = "Copy a prompt when the Agent capability was refused."
 "editor.write" = "Apply AI-suggested edits into the focused editor."
-"process:claude" = "Reuse the locally signed-in Claude Code CLI."
-"process:codex" = "Reuse the locally signed-in Codex CLI."
 
 [[contributes.views]]
 id = "chat"

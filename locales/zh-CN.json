@@ -56,7 +56,5 @@
   "Send messages to the OpenAI API and receive streamed replies.": "调用 OpenAI API 发送消息并接收流式回复。",
   "Store the API key in the OS keychain; the plugin never reads it back.": "把 API Key 存入系统钥匙串，插件自身不会读回它。",
   "Copy a prompt when the Agent capability was refused.": "Agent 能力被拒绝时，把提示词复制到剪贴板。",
-  "Apply AI-suggested edits into the focused editor.": "把 AI 建议的改动应用到当前编辑器。",
-  "Reuse the locally signed-in Claude Code CLI.": "复用本机已登录的 Claude Code CLI。",
-  "Reuse the locally signed-in Codex CLI.": "复用本机已登录的 Codex CLI。"
+  "Apply AI-suggested edits into the focused editor.": "把 AI 建议的改动应用到当前编辑器。"
 }
