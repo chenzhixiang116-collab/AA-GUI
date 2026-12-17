@@ -12,7 +12,7 @@
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
     Context, Error, HttpRequest, Invocation, LogLevel, NewTask, NotificationLevel, Plugin,
-    Position, Range, TextEdit, host, register_plugin,
+    Position, Range, TextEdit, TextQuery, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,6 +25,13 @@ const MAX_SETTINGS_ITEMS: usize = 64;
 const MAX_MESSAGES: usize = 100;
 const MAX_FILE_CHARS: usize = 4000;
 const MAX_CONTEXT_FILES: usize = 16;
+/// Route D (编码模式): provider round-trips inside one task before giving up.
+const MAX_CODING_ROUNDS: usize = 8;
+const MAX_TOOL_CALLS_PER_ROUND: usize = 8;
+const MAX_TOOL_READ_CHARS: usize = 12_000;
+const MAX_TOOL_LIST: u32 = 100;
+const MAX_TOOL_SEARCH: u32 = 60;
+const MAX_TOOL_WRITE_BYTES: usize = 1_048_576;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ChatMessage {
@@ -96,11 +103,12 @@ fn sanitize_snapshot(value: &Value) -> Option<Value> {
     }
     let provider = value.get("provider").and_then(Value::as_str).unwrap_or("claude");
     let backend = value.get("backend").and_then(Value::as_str).unwrap_or("agent");
-    // The run mode picked in the composer: "auto" (decide on send), "api",
-    // "agent" or "cli". Kept in its own key so snapshots written by older
+    // The run mode picked in the composer: "auto" (decide on send), "coding"
+    // (AA GUI runs the tools itself), "api" (plain chat), "agent" (native
+    // Agent task) or "cli". Kept in its own key so snapshots written by older
     // builds (which only had the default "agent" backend) restore as auto.
     let mode = value.get("mode").and_then(Value::as_str).unwrap_or("auto");
-    let mode = if matches!(mode, "auto" | "api" | "agent" | "cli") { mode } else { "auto" };
+    let mode = if matches!(mode, "auto" | "coding" | "api" | "agent" | "cli") { mode } else { "auto" };
     let chips: Vec<Value> = value
         .get("chips")
         .and_then(Value::as_array)
@@ -183,21 +191,24 @@ fn extract_delta(provider: &str, event: &Value) -> String {
 
 /// Decide which backend a `send` actually uses.
 ///
-/// The mode picker in the composer sends what the user chose: `api` (chat
-/// with the enabled provider's endpoint), `agent` (hand the prompt to a
-/// native Agent task) or `cli`. Anything else (`auto`, or a missing field)
-/// means "decide for me": a provider enabled in the AA GUI settings panel
-/// *is* an API endpoint (Base URL / model / key), so it wins over the IDE
-/// setting's default `agent`; without one the native Agent route is used,
-/// unless the IDE setting itself says `api`.
+/// The mode picker in the composer sends what the user chose: `coding`
+/// (AA GUI executes the task itself: reads / searches / writes project files
+/// in a tool loop), `api` (plain chat with the enabled provider's endpoint),
+/// `agent` (hand the prompt to a native Agent task) or `cli`. Anything else
+/// (`auto`, or a missing field) means "decide for me": a provider enabled in
+/// the AA GUI settings panel *is* an API endpoint (Base URL / model / key),
+/// so it wins over the IDE setting's default `agent` and runs the coding
+/// loop — that is the whole point of AA GUI. Without one the native Agent
+/// route is used, unless the IDE setting itself says `api` (then coding too).
 fn decide_backend(has_active_provider: bool, requested: &str, ide_backend: &str) -> &'static str {
     match requested {
         "cli" => "cli",
         "api" => "api",
+        "coding" => "coding",
         "agent" => "agent",
         _ => {
             if has_active_provider || ide_backend == "api" {
-                "api"
+                "coding"
             } else {
                 "agent"
             }
@@ -436,6 +447,358 @@ fn join_base(base: &str, path: &str) -> String {
     }
 }
 
+/* --------------------- route D: coding tool loop --------------------- */
+
+/// Everything needed to call one provider: resolved model, secret name,
+/// gateway URL and auth header. Shared by route_api (streaming chat) and
+/// route_coding (autonomous tool loop).
+struct ApiEndpoint {
+    model: String,
+    secret: String,
+    custom_base: Option<String>,
+    url: String,
+    header_name: String,
+    header_value: String,
+    api_timeout: u64,
+}
+
+impl ApiEndpoint {
+    fn request(&self, body: &Value, timeout_ms: u64) -> HttpRequest {
+        let mut req = HttpRequest::post(&self.url, serde_json::to_vec(body).unwrap_or_default());
+        req.headers = vec![
+            ("content-type".into(), "application/json".into()),
+            (self.header_name.clone(), self.header_value.clone()),
+            ("anthropic-version".into(), "2023-06-01".into()),
+        ];
+        req.timeout_ms = Some(timeout_ms.min(u32::MAX as u64) as u32);
+        req
+    }
+}
+
+/// One tool call the model asked for in an ```aa-gui block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolCall {
+    Read { path: String },
+    List { glob: String },
+    Search { pattern: String },
+    Write { path: String, content: String },
+}
+
+struct ToolOutcome {
+    /// One short line shown in the chat bubble.
+    step: String,
+    /// Full text fed back to the model as the tool result.
+    result: String,
+}
+
+/// Turn an absolute path inside `root` into the root-relative form shown to
+/// the model (always with `/` separators).
+fn relativize(root: &str, path: &str) -> String {
+    let r = root.trim_end_matches(['/', '\\']);
+    if r.is_empty() {
+        return path.replace('\\', "/");
+    }
+    match path.strip_prefix(r) {
+        Some(rest) => {
+            let rel = rest.trim_start_matches(['/', '\\']);
+            if rel.is_empty() { path.replace('\\', "/") } else { rel.replace('\\', "/") }
+        }
+        None => path.replace('\\', "/"),
+    }
+}
+
+fn clean_tool_path(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+        .trim()
+        .to_string()
+}
+
+fn tool_call_from_block(block: &str) -> Option<ToolCall> {
+    let (head, body) = match block.split_once('\n') {
+        Some((h, b)) => (h.trim(), b),
+        None => (block.trim(), ""),
+    };
+    let mut parts = head.splitn(2, char::is_whitespace);
+    let cmd = parts.next()?.to_ascii_lowercase();
+    let arg = parts.next().unwrap_or("").trim();
+    match cmd.as_str() {
+        "read" => {
+            let path = clean_tool_path(arg);
+            if path.is_empty() { None } else { Some(ToolCall::Read { path }) }
+        }
+        "list" => {
+            let glob = clean_tool_path(arg);
+            Some(ToolCall::List { glob: if glob.is_empty() { "**/*".into() } else { glob } })
+        }
+        "search" => {
+            if arg.is_empty() { None } else { Some(ToolCall::Search { pattern: arg.to_string() }) }
+        }
+        "write" => {
+            let path = clean_tool_path(arg);
+            if path.is_empty() { None } else { Some(ToolCall::Write { path, content: body.to_string() }) }
+        }
+        _ => None,
+    }
+}
+
+/// Split a model reply into the text meant for the user and the ```aa-gui
+/// tool blocks. Works with any chat model — no provider-side function calling
+/// needed (the gateway's support for Anthropic tools is unverified). The
+/// content of a block, minus its first command line, is the write payload, so
+/// code inside it is never JSON-escaped.
+fn parse_tool_blocks(reply: &str) -> (String, Vec<ToolCall>) {
+    let mut display: Vec<&str> = Vec::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut block: Option<Vec<&str>> = None;
+    for line in reply.lines() {
+        let t = line.trim();
+        match block.as_mut() {
+            None => {
+                if t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("aa-gui") {
+                    block = Some(Vec::new());
+                } else {
+                    display.push(line);
+                }
+            }
+            Some(lines) => {
+                if t == "```" {
+                    if let Some(call) = tool_call_from_block(&lines.join("\n")) {
+                        calls.push(call);
+                    }
+                    block = None;
+                } else {
+                    lines.push(line);
+                }
+            }
+        }
+    }
+    if let Some(lines) = block {
+        // Unterminated block (the reply got cut off): keep it visible instead
+        // of silently dropping it, and do not execute a half-written write.
+        display.push("```aa-gui");
+        display.extend(lines);
+    }
+    (display.join("\n").trim().to_string(), calls)
+}
+
+fn coding_system_prompt(root: &str, files: &[String]) -> String {
+    let listing = if files.is_empty() {
+        "（还没有列出文件，可用 list 查看）".to_string()
+    } else {
+        files.iter().take(200).cloned().collect::<Vec<_>>().join("\n")
+    };
+    format!(
+        "你是 AA GUI（All Agent GUI）的编码助手，运行在 OpenIDEA 编辑器里，可以直接读取和写入当前项目里的文件。\n\
+\n\
+项目根目录：{root}\n\
+项目文件（相对路径，最多 200 个）：\n\
+{listing}\n\
+\n\
+要调用工具，请在回复里输出一个语言标记为 aa-gui 的代码块，块的第一行写命令：\n\
+- read 路径：读取文件全文。\n\
+- list [glob]：列出匹配 glob 的文件，默认 **/*。\n\
+- search 文本 或 search /正则/：在项目里搜索，返回 路径:行号: 该行内容。\n\
+- write 路径：代码块第一行之后的所有内容会整体写入（覆盖或新建）该文件。\n\
+\n\
+规则：\n\
+1. 改代码前先用 read 或 search 了解真实内容，不要猜。\n\
+2. write 是整文件覆盖：必须输出修改后的完整文件内容，不能写「其余不变」或省略号。\n\
+3. 一次回复可以放多个 aa-gui 代码块，会按顺序执行；执行结果会在下一条消息里返回给你。\n\
+4. 拿到工具结果后继续，直到完成用户的任务；完成后不要再输出 aa-gui 代码块，直接用中文总结改了哪些文件、做了什么。\n\
+5. 不能运行终端命令、构建或测试，不要声称已经运行过。"
+    )
+}
+
+/// Some gateways ignore `stream: false` and still answer with SSE. Pull the
+/// text deltas out of that body so the coding loop keeps working.
+fn text_from_sse(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+        if v["type"].as_str() == Some("content_block_delta") {
+            if let Some(t) = v["delta"]["text"].as_str() {
+                out.push_str(t);
+            }
+        } else if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+/// Text of a non-streaming completion: Anthropic `content[]` or OpenAI
+/// `choices[0].message.content` (string or parts). An error envelope or an
+/// unparseable body comes back as the human-readable reason.
+fn completion_text(provider: &str, body: &[u8]) -> Result<String, String> {
+    let text = String::from_utf8_lossy(body);
+    let value: Value = match serde_json::from_str(text.trim()) {
+        Ok(v) => v,
+        Err(_) => {
+            // Tolerate a gateway that answers SSE even though stream=false.
+            let sse = text_from_sse(&text);
+            if !sse.is_empty() {
+                return Ok(sse);
+            }
+            return Err(format!(
+                "模型接口返回了无法解析的内容：{}",
+                text.trim().chars().take(200).collect::<String>()
+            ));
+        }
+    };
+    let has_content = value.get("content").is_some() || value.get("choices").is_some();
+    if !has_content {
+        let detail = api_error_detail(body);
+        return Err(if detail.is_empty() { "模型接口返回里没有回复内容".into() } else { detail });
+    }
+    let out = if provider == "openai" {
+        let msg = &value["choices"][0]["message"]["content"];
+        match msg {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p["text"].as_str().or_else(|| p["content"].as_str()))
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => value["choices"][0]["text"].as_str().unwrap_or("").to_string(),
+        }
+    } else {
+        value["content"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p["type"].is_null() || p["type"].as_str() == Some("text"))
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default()
+    };
+    Ok(out)
+}
+
+fn tool_failure(step_action: &str, rel: &str, reason: &str) -> ToolOutcome {
+    ToolOutcome {
+        step: format!("{step_action} `{rel}` 失败：{reason}"),
+        result: format!("错误：{step_action} {rel} 失败：{reason}"),
+    }
+}
+
+/// Run one tool call against the open project. A missing capability is
+/// propagated (so the page shows the authorise button); ordinary failures
+/// (file not found, unsaved editor buffer, ...) become a tool result the model
+/// can react to.
+fn execute_tool(ctx: &Invocation, root: &str, call: &ToolCall) -> Result<ToolOutcome, Error> {
+    let Some(project) = ctx.project() else {
+        return Ok(ToolOutcome {
+            step: "没有打开的项目".into(),
+            result: "错误：当前没有打开的项目，无法读写文件".into(),
+        });
+    };
+    match call {
+        ToolCall::Read { path } => {
+            let rel = relativize(root, path);
+            match project.read_file(path) {
+                Ok(text) => {
+                    let total = text.chars().count();
+                    let cut = total > MAX_TOOL_READ_CHARS;
+                    let body: String = if cut { text.chars().take(MAX_TOOL_READ_CHARS).collect() } else { text };
+                    let lines = body.lines().count();
+                    let result = if cut {
+                        format!("--- {rel} ---\n{body}\n…（文件共 {total} 字符，只显示前 {MAX_TOOL_READ_CHARS} 字符）\n")
+                    } else {
+                        format!("--- {rel} ---\n{body}\n")
+                    };
+                    Ok(ToolOutcome { step: format!("已读取 `{rel}`（{lines} 行）"), result })
+                }
+                Err(err) if capability(&err).is_some() => Err(err),
+                Err(err) => Ok(tool_failure("读取", &rel, &error_text(&err))),
+            }
+        }
+        ToolCall::List { glob } => match project.find_files(glob, MAX_TOOL_LIST) {
+            Ok(paths) => {
+                let rels: Vec<String> = paths.iter().map(|p| relativize(root, p)).collect();
+                let n = rels.len();
+                let result = if rels.is_empty() {
+                    format!("（没有匹配 {glob} 的文件）")
+                } else {
+                    rels.join("\n")
+                };
+                Ok(ToolOutcome { step: format!("列出 `{glob}`：{n} 个文件"), result })
+            }
+            Err(err) if capability(&err).is_some() => Err(err),
+            Err(err) => Ok(tool_failure("列出", glob, &error_text(&err))),
+        },
+        ToolCall::Search { pattern } => {
+            let (pat, regex) = if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
+                (pattern[1..pattern.len() - 1].to_string(), true)
+            } else {
+                (pattern.clone(), false)
+            };
+            let query = TextQuery {
+                pattern: pat,
+                regex,
+                case_sensitive: false,
+                whole_word: false,
+                include: Vec::new(),
+                exclude: Vec::new(),
+            };
+            match project.search_text(&query, MAX_TOOL_SEARCH) {
+                Ok(found) => {
+                    let n = found.matches.len();
+                    let mut out = String::new();
+                    for m in found.matches.iter() {
+                        let rel = relativize(root, &m.location.path);
+                        let line = m.location.range.start.line + 1;
+                        let text: String = m.line.trim().chars().take(200).collect();
+                        out.push_str(&format!("{rel}:{line}: {text}\n"));
+                    }
+                    if found.limit_hit {
+                        out.push_str("（结果过多，只显示前若干条，请缩小搜索范围）\n");
+                    }
+                    let result = if out.is_empty() { format!("（没有找到 {pattern}）") } else { out };
+                    Ok(ToolOutcome { step: format!("搜索 `{pattern}`：{n} 处"), result })
+                }
+                Err(err) if capability(&err).is_some() => Err(err),
+                Err(err) => Ok(tool_failure("搜索", pattern, &error_text(&err))),
+            }
+        }
+        ToolCall::Write { path, content } => {
+            let rel = relativize(root, path);
+            if content.len() > MAX_TOOL_WRITE_BYTES {
+                let reason = format!("内容过大（{} 字节），单次写入上限 {MAX_TOOL_WRITE_BYTES} 字节", content.len());
+                return Ok(tool_failure("写入", &rel, &reason));
+            }
+            match project.write_file(path, content) {
+                Ok(()) => {
+                    let chars = content.chars().count();
+                    let lines = content.lines().count();
+                    Ok(ToolOutcome {
+                        step: format!("已写入 `{rel}`（{chars} 字符，{lines} 行）"),
+                        result: format!("已写入 {rel}（{chars} 字符，{lines} 行）"),
+                    })
+                }
+                Err(err) if capability(&err).is_some() => Err(err),
+                Err(err) => {
+                    let reason = match &err {
+                        Error::Invalid(m) if m.contains("unsaved") => {
+                            "该文件在编辑器里有未保存的改动，请先在编辑器保存（Ctrl+S）后再试".to_string()
+                        }
+                        _ => error_text(&err),
+                    };
+                    Ok(tool_failure("写入", &rel, &reason))
+                }
+            }
+        }
+    }
+}
+
 /* ------------------------------ plugin ------------------------------ */
 
 impl Main {
@@ -581,24 +944,11 @@ impl Main {
         }
     }
 
-    /// Route B: HTTPS API with SSE streaming (fetch_stream, API 1.19).
-    /// The key never reaches this process: {{secret:...}} is expanded by the
-    /// host on the way out.
-    ///
-    /// Everything here happens inside a host task: the 5 s plugin-call budget
-    /// would otherwise kill the instance on any reply slower than 5 s. Each
-    /// `report` / `is_cancelled` renews the 60 s task budget, so a stream that
-    /// keeps producing tokens (or is still being polled) is never cut off.
-    fn route_api(
-        &mut self,
-        view: &str,
-        provider: &str,
-        prompt: &str,
-        model_override: Option<&str>,
-    ) -> Result<(), Error> {
-        // A model picked in the composer wins; then the active provider's main
-        // model; then the IDE-owned setting. A provider enabled in the custom
-        // settings panel also wins for base URL and secret name.
+    /// Resolve the endpoint both API routes share: a model picked in the
+    /// composer wins, then the active provider's main model, then the
+    /// IDE-owned setting; a provider enabled in the custom settings panel also
+    /// wins for base URL, secret name and auth mode.
+    fn resolve_endpoint(&self, provider: &str, model_override: Option<&str>) -> ApiEndpoint {
         let cfg = self.settings();
         let active = active_provider(&cfg);
         let model = model_override
@@ -628,8 +978,9 @@ impl Main {
             });
         // A custom gateway base URL: the active provider's Base URL first, then
         // the API Base URL setting. net:setting:apiBaseUrl /
-        // net:http:setting:apiBaseUrl only grant the host the user approved in
-        // Settings; anything else comes back as Denied and is reported below.
+        // net.http:setting:apiBaseUrl only grant the host the user approved in
+        // Settings; anything else comes back as Denied and is reported by the
+        // callers.
         let custom_base = active
             .as_ref()
             .and_then(|p| p["baseUrl"].as_str())
@@ -652,20 +1003,6 @@ impl Main {
                 }
             }
         };
-        let body = if provider == "openai" {
-            json!({
-                "model": model,
-                "stream": true,
-                "messages": [{"role": "user", "content": prompt}]
-            })
-        } else {
-            json!({
-                "model": model,
-                "max_tokens": 2048,
-                "stream": true,
-                "messages": [{"role": "user", "content": prompt}]
-            })
-        };
         // Claude Code sends ANTHROPIC_AUTH_TOKEN as `Authorization: Bearer`.
         // A custom gateway keeps that behaviour by default; authMode can pin
         // x-api-key or bearer explicitly for a provider.
@@ -682,24 +1019,63 @@ impl Main {
         } else {
             format!("{{{{secret:{secret}}}}}")
         };
-        if !host::secret_is_set(&secret) {
-            report_error(view, &Error::Denied("secrets".into()));
-            return Ok(());
-        }
         let api_timeout = host::setting_number("apiTimeoutMs")
             .unwrap_or(30_000.0)
             .clamp(5_000.0, 120_000.0) as u64;
+        ApiEndpoint {
+            model,
+            secret,
+            custom_base,
+            url,
+            header_name: header_name.to_string(),
+            header_value,
+            api_timeout,
+        }
+    }
+
+    /// Route B: HTTPS API with SSE streaming (fetch_stream, API 1.19).
+    /// The key never reaches this process: {{secret:...}} is expanded by the
+    /// host on the way out.
+    ///
+    /// Everything here happens inside a host task: the 5 s plugin-call budget
+    /// would otherwise kill the instance on any reply slower than 5 s. Each
+    /// `report` / `is_cancelled` renews the 60 s task budget, so a stream that
+    /// keeps producing tokens (or is still being polled) is never cut off.
+    fn route_api(
+        &mut self,
+        view: &str,
+        provider: &str,
+        prompt: &str,
+        model_override: Option<&str>,
+    ) -> Result<(), Error> {
+        let ep = self.resolve_endpoint(provider, model_override);
+        let model = ep.model.clone();
+        let url = ep.url.clone();
+        let custom_base = ep.custom_base.clone();
+        let api_timeout = ep.api_timeout;
+        let body = if provider == "openai" {
+            json!({
+                "model": model,
+                "stream": true,
+                "messages": [{"role": "user", "content": prompt}]
+            })
+        } else {
+            json!({
+                "model": model,
+                "max_tokens": 2048,
+                "stream": true,
+                "messages": [{"role": "user", "content": prompt}]
+            })
+        };
+        if !host::secret_is_set(&ep.secret) {
+            report_error(view, &Error::Denied("secrets".into()));
+            return Ok(());
+        }
         let _ = host::log(
             LogLevel::Info,
-            &format!("route_api: provider={provider} model={model} url={url} secret={secret}"),
+            &format!("route_api: provider={provider} model={model} url={url} secret={}", ep.secret),
         );
-        let mut req = HttpRequest::post(&url, serde_json::to_vec(&body).unwrap_or_default());
-        req.headers = vec![
-            ("content-type".into(), "application/json".into()),
-            (header_name.into(), header_value),
-            ("anthropic-version".into(), "2023-06-01".into()),
-        ];
-        req.timeout_ms = Some(api_timeout.min(u32::MAX as u64) as u32);
+        let req = ep.request(&body, api_timeout);
 
         let task = host::begin_task("AA GUI: 生成回复", true);
         task.report(0, None, Some(&format!("正在请求 {model}…")));
@@ -815,6 +1191,187 @@ impl Main {
         push(view, json!({ "op": "done" }))
     }
 
+    /// Route D: AA GUI executes the task itself. Inside one host task the
+    /// plugin loops: call the provider (non-streaming, so any model works and
+    /// the whole reply is easy to parse), read the ```aa-gui tool blocks, run
+    /// them against the open project (read / list / search / write) and feed
+    /// the results back, until the model answers without a tool block or
+    /// MAX_CODING_ROUNDS is hit. No native Agent task is created and no shell
+    /// command is run; writing files needs `project.write`.
+    fn route_coding(
+        &mut self,
+        view: &str,
+        provider: &str,
+        prompt: &str,
+        model_override: Option<&str>,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        let ep = self.resolve_endpoint(provider, model_override);
+        let model = ep.model.clone();
+        let url = ep.url.clone();
+        let custom_base = ep.custom_base.clone();
+        if !host::secret_is_set(&ep.secret) {
+            report_error(view, &Error::Denied("secrets".into()));
+            return Ok(());
+        }
+        let root = ctx.project().and_then(|p| p.root().ok()).unwrap_or_default();
+        let files: Vec<String> = project_files(ctx).iter().map(|p| relativize(&root, p)).collect();
+        let system = coding_system_prompt(&root, &files);
+        let mut messages: Vec<Value> = vec![json!({ "role": "user", "content": prompt })];
+        let _ = host::log(
+            LogLevel::Info,
+            &format!("route_coding: provider={provider} model={model} url={url}"),
+        );
+
+        let task = host::begin_task("AA GUI: 执行任务", true);
+        let mut shown = String::new();
+        let mut cancelled = false;
+
+        for round in 0..MAX_CODING_ROUNDS {
+            if self.cancel_requested || task.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let progress = format!("第 {} 轮：正在请求 {model}…", round + 1);
+            task.report(round as u32, Some(MAX_CODING_ROUNDS as u32), Some(&progress));
+            push(view, json!({ "op": "status", "text": progress }))?;
+
+            let body = if provider == "openai" {
+                let mut msgs: Vec<Value> = vec![json!({ "role": "system", "content": system })];
+                msgs.extend(messages.iter().cloned());
+                json!({ "model": model, "stream": false, "messages": msgs })
+            } else {
+                json!({
+                    "model": model,
+                    "max_tokens": 4096,
+                    "stream": false,
+                    "system": system,
+                    "messages": messages
+                })
+            };
+            let timeout = (ep.api_timeout * 2).clamp(30_000, 120_000);
+            let req = ep.request(&body, timeout);
+            let res = match host::fetch(&req) {
+                Ok(res) => res,
+                Err(err) if capability(&err).is_some() && custom_base.is_some() => {
+                    drop(task);
+                    let _ = push(view, json!({
+                        "op": "error",
+                        "capability": capability(&err),
+                        "page": "general",
+                        "message": format!(
+                            "自定义请求地址 {url} 未获授权（{}）。该主机尚未在 IDE 里获得批准：请点下方「打开通用设置」，在 设置 › 插件 › AA GUI › 通用（General）的「API Base URL（自定义网关）」填入同一地址并保存/应用，在弹出的对话框里点「允许」；也可以在 设置 › 插件 › AA GUI 的权限列表里对显示为「待批准」的主机点「允许」。授权后该主机的所有端口都可用。",
+                            error_text(&err)
+                        )
+                    }));
+                    return Ok(());
+                }
+                Err(err) => {
+                    drop(task);
+                    return Err(err);
+                }
+            };
+            let status = res.status;
+            if !(200..300).contains(&status) {
+                let detail = api_error_detail(&res.body);
+                drop(task);
+                let _ = host::log(LogLevel::Warn, &format!("route_coding: HTTP {status} {detail}"));
+                push(view, json!({
+                    "op": "error",
+                    "message": api_failure_text(status, &model, &detail)
+                }))?;
+                return Ok(());
+            }
+            let reply = match completion_text(provider, &res.body) {
+                Ok(reply) => reply,
+                Err(detail) => {
+                    drop(task);
+                    push(view, json!({
+                        "op": "error",
+                        "message": api_failure_text(status, &model, &detail)
+                    }))?;
+                    return Ok(());
+                }
+            };
+            let (display, calls) = parse_tool_blocks(&reply);
+            if !display.is_empty() {
+                push(view, json!({ "op": "delta", "text": format!("{display}\n\n") }))?;
+                shown.push_str(&display);
+                shown.push_str("\n\n");
+            }
+            if calls.is_empty() {
+                if shown.trim().is_empty() {
+                    drop(task);
+                    push(view, json!({ "op": "error", "message": format!("模型返回了空回复（模型 {model}）") }))?;
+                    return Ok(());
+                }
+                break;
+            }
+            // Feed the assistant's raw turn (tool blocks included) back, then
+            // the ordered results of every block as the next user message.
+            messages.push(json!({ "role": "assistant", "content": reply }));
+            let mut results = String::new();
+            let mut steps = String::new();
+            let mut denied: Option<Error> = None;
+            for call in calls.into_iter().take(MAX_TOOL_CALLS_PER_ROUND) {
+                if self.cancel_requested || task.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                match execute_tool(ctx, &root, &call) {
+                    Ok(out) => {
+                        steps.push_str(&format!("- {}\n", out.step));
+                        results.push_str(&out.result);
+                        if !out.result.ends_with('\n') {
+                            results.push('\n');
+                        }
+                    }
+                    Err(err) => {
+                        denied = Some(err);
+                        break;
+                    }
+                }
+            }
+            if !steps.is_empty() {
+                push(view, json!({ "op": "delta", "text": format!("{steps}\n") }))?;
+                shown.push_str(&steps);
+                shown.push('\n');
+            }
+            task.report((round as u32 + 1).min(MAX_CODING_ROUNDS as u32), Some(MAX_CODING_ROUNDS as u32), Some("正在执行工具…"));
+            if let Some(err) = denied {
+                drop(task);
+                if !shown.trim().is_empty() {
+                    self.record("assistant", shown.trim());
+                }
+                report_error(view, &err);
+                return Ok(());
+            }
+            if cancelled {
+                break;
+            }
+            if round + 1 == MAX_CODING_ROUNDS {
+                let note = format!("（已达到最大工具轮数 {MAX_CODING_ROUNDS}，任务暂停：可以再发一条消息让它继续）\n");
+                push(view, json!({ "op": "delta", "text": note }))?;
+                shown.push_str(&note);
+                break;
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": format!("工具执行结果：\n{results}\n请根据结果继续；完成后再用中文总结，不要再输出 aa-gui 代码块。")
+            }));
+        }
+        drop(task);
+        if !shown.trim().is_empty() {
+            self.record("assistant", shown.trim());
+        }
+        if cancelled {
+            push(view, json!({ "op": "done" }))?;
+            push(view, json!({ "op": "status", "text": "已停止执行" }))?;
+            return Ok(());
+        }
+        push(view, json!({ "op": "done" }))
+    }
+
     fn send(&mut self, view: &str, m: &Value, ctx: &Invocation) -> Result<(), Error> {
         if self.streaming {
             push(view, json!({ "op": "error", "message": "正在生成中，请先停止" }))?;
@@ -862,6 +1419,7 @@ impl Main {
         self.streaming = true;
         self.cancel_requested = false;
         let result = match backend.as_str() {
+            "coding" => self.route_coding(view, &provider, &prompt, model_override.as_deref(), ctx),
             "api" => self.route_api(view, &provider, &prompt, model_override.as_deref()),
             "cli" => push(view, json!({
                 "op": "error",
@@ -1316,6 +1874,8 @@ mod tests {
         // old snapshot without "mode" restores as auto (never as a pinned agent).
         let picked = sanitize_snapshot(&json!({ "version": 1, "mode": "agent", "chips": [] })).unwrap();
         assert_eq!(picked["mode"], "agent");
+        let coding = sanitize_snapshot(&json!({ "version": 1, "mode": "coding", "chips": [] })).unwrap();
+        assert_eq!(coding["mode"], "coding");
         let junk = sanitize_snapshot(&json!({ "version": 1, "mode": "rm -rf /", "chips": [] })).unwrap();
         assert_eq!(junk["mode"], "auto");
         let legacy = sanitize_snapshot(&json!({ "version": 1, "backend": "agent" })).unwrap();
@@ -1484,19 +2044,100 @@ mod tests {
 
     #[test]
     fn mode_picker_choices_are_honoured_and_auto_prefers_the_provider() {
-        // auto (or a missing field) with an enabled provider → API, because a
-        // provider in the panel is an API endpoint. This is what the page
-        // sends by default and what used to silently hit the agent route.
-        assert_eq!(decide_backend(true, "auto", "agent"), "api");
-        assert_eq!(decide_backend(true, "", "agent"), "api");
+        // auto (or a missing field) with an enabled provider → coding: AA GUI
+        // runs the task itself (reads / writes project files) instead of
+        // handing it to the IDE's native Agent. This is what the page sends by
+        // default and what used to silently hit the agent route.
+        assert_eq!(decide_backend(true, "auto", "agent"), "coding");
+        assert_eq!(decide_backend(true, "", "agent"), "coding");
         assert_eq!(decide_backend(false, "auto", "agent"), "agent");
-        assert_eq!(decide_backend(false, "auto", "api"), "api");
+        assert_eq!(decide_backend(false, "auto", "api"), "coding");
         // Explicit picker choices win, even against an enabled provider:
-        // "agent" is the composer's 原生 Agent 任务 mode.
-        assert_eq!(decide_backend(true, "agent", "agent"), "agent");
+        // "api" is the composer's 对话模式 (plain chat), "agent" the native
+        // Agent task, "coding" the autonomous tool loop.
         assert_eq!(decide_backend(true, "api", "agent"), "api");
         assert_eq!(decide_backend(false, "api", "agent"), "api");
+        assert_eq!(decide_backend(true, "agent", "agent"), "agent");
+        assert_eq!(decide_backend(true, "coding", "agent"), "coding");
         assert_eq!(decide_backend(true, "cli", "agent"), "cli");
+    }
+
+    #[test]
+    fn tool_blocks_are_parsed_and_stay_out_of_the_display_text() {
+        let reply = "先看一下文件。\n\n```aa-gui\nread src/lib.rs\n```\n\n再改：\n```aa-gui\nwrite src/new file.txt\nline1\n  indented line\n```\n\n完成。";
+        let (display, calls) = parse_tool_blocks(reply);
+        assert_eq!(
+            calls,
+            vec![
+                ToolCall::Read { path: "src/lib.rs".into() },
+                ToolCall::Write { path: "src/new file.txt".into(), content: "line1\n  indented line".into() },
+            ]
+        );
+        assert!(display.contains("先看一下文件。"), "{display}");
+        assert!(display.contains("完成。"), "{display}");
+        assert!(!display.contains("aa-gui"), "tool blocks are hidden from the bubble: {display}");
+        assert!(!display.contains("indented line"), "file content stays out of the chat: {display}");
+    }
+
+    #[test]
+    fn list_search_and_unknown_tool_blocks_parse_as_expected() {
+        let reply = "```AA-GUI\nlist\n```\n```aa-gui\nlist src/**/*.rs\n```\n```aa-gui\nsearch fn main\n```\n```aa-gui\nsearch /fn\\s+main/\n```\n```aa-gui\nbogus x\n```";
+        let (display, calls) = parse_tool_blocks(reply);
+        assert_eq!(
+            calls,
+            vec![
+                ToolCall::List { glob: "**/*".into() },
+                ToolCall::List { glob: "src/**/*.rs".into() },
+                ToolCall::Search { pattern: "fn main".into() },
+                ToolCall::Search { pattern: "/fn\\s+main/".into() },
+            ]
+        );
+        assert!(display.is_empty(), "nothing but blocks → no text for the user: {display}");
+
+        // An unterminated block (reply cut off) is shown, never executed.
+        let (display, calls) = parse_tool_blocks("打算写入：\n```aa-gui\nwrite a.txt\nhalf");
+        assert!(calls.is_empty());
+        assert!(display.contains("half"));
+        // Ordinary code fences are left alone.
+        let (display, calls) = parse_tool_blocks("```rust\nfn main() {}\n```");
+        assert!(calls.is_empty());
+        assert!(display.contains("fn main() {}"));
+    }
+
+    #[test]
+    fn completion_text_reads_anthropic_and_openai_shapes() {
+        let anthropic = br#"{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"hello "},{"type":"text","text":"world"}],"stop_reason":"end_turn"}"#;
+        assert_eq!(completion_text("claude", anthropic).unwrap(), "hello world");
+        let openai = br#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#;
+        assert_eq!(completion_text("openai", openai).unwrap(), "hi");
+        let parts = br#"{"choices":[{"message":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}]}"#;
+        assert_eq!(completion_text("openai", parts).unwrap(), "ab");
+        let envelope = br#"{"error":{"message":"No available channel"}}"#;
+        assert_eq!(completion_text("claude", envelope).unwrap_err(), "No available channel");
+        assert!(completion_text("claude", b"not json").unwrap_err().contains("无法解析"));
+        // A gateway that streams anyway (stream=false ignored) still yields text.
+        let sse = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"x\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"b\"}}\n\ndata: [DONE]\n\n";
+        assert_eq!(completion_text("claude", sse).unwrap(), "ab");
+    }
+
+    #[test]
+    fn relativize_strips_the_project_root() {
+        assert_eq!(relativize("/proj", "/proj/src/lib.rs"), "src/lib.rs");
+        assert_eq!(relativize("/proj/", "/proj/src/lib.rs"), "src/lib.rs");
+        assert_eq!(relativize("C:\\proj", "C:\\proj\\src\\a.rs"), "src/a.rs");
+        assert_eq!(relativize("", "/abs/a.rs"), "/abs/a.rs");
+        assert_eq!(relativize("/proj", "/elsewhere/b.rs"), "/elsewhere/b.rs");
+    }
+
+    #[test]
+    fn coding_prompt_lists_the_project_and_the_tool_protocol() {
+        let prompt = coding_system_prompt("/proj", &["src/lib.rs".into(), "README.md".into()]);
+        assert!(prompt.contains("/proj"));
+        assert!(prompt.contains("src/lib.rs"));
+        assert!(prompt.contains("aa-gui"));
+        assert!(prompt.contains("read"), "documents read");
+        assert!(prompt.contains("write"), "documents write");
+        assert!(prompt.contains("不能运行终端命令"), "states the shell limitation");
     }
 
     #[test]

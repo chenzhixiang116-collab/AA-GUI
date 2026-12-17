@@ -31,17 +31,23 @@
     { key: '#copilot', desc: 'GitHub Copilot' }
   ];
   var PREVIEW_FILES = ['src/lib.rs', 'web/app.js', 'plugin.toml', 'Cargo.toml', 'settings.schema.json'];
-  var BACKEND_LABEL = { agent: 'Native Agent', api: 'HTTPS API', cli: 'Local CLI' };
-  var MODE_LABEL = { api: '对话模式', agent: '原生 Agent', cli: 'CLI' };
+  var BACKEND_LABEL = { coding: '自主执行', api: 'HTTPS API', agent: 'Native Agent', cli: 'Local CLI' };
+  var MODE_LABEL = { coding: '编码模式', api: '对话模式', agent: '原生 Agent', cli: 'CLI' };
   // What the bottom-left mode picker offers. These are the routes this plugin
   // can actually take: the open-source 5 permission modes belong to Claude
   // Code's tool approval, which the API route does not have (no tools) and the
   // native Agent route leaves entirely to the IDE's Agents window (the host's
-  // start_agent_task has no permission-mode field).
+  // start_agent_task has no permission-mode field). The coding route is AA
+  // GUI's own tool loop: it reads / searches / writes project files itself.
   var MODE_ITEMS = [
     {
+      id: 'coding', label: '编码模式',
+      desc: 'AA GUI 自己执行任务：读取 / 搜索项目文件并写入代码改动，多轮直到完成（需 project.write 权限，不运行终端命令）',
+      icon: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg>'
+    },
+    {
       id: 'api', label: '对话模式',
-      desc: '流式请求启用中的供应商（Base URL · 模型 · 密钥），直接回复，不调用本地工具',
+      desc: '只聊天：流式请求启用中的供应商（Base URL · 模型 · 密钥），直接回复，不读写项目文件',
       icon: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 3v-4.6A7.5 7.5 0 0 1 8.5 4h4A7.5 7.5 0 0 1 20 11.5Z"/><path d="M9 10h6M9 13.5h3.5"/></svg>'
     },
     {
@@ -55,8 +61,8 @@
   var state = {
     version: 1,
     provider: 'claude',
-    // 'auto' lets the plugin decide (enabled provider → api, none → agent);
-    // 'api' / 'agent' / 'cli' are explicit picks from the mode menu.
+    // 'auto' lets the plugin decide (enabled provider → coding, none → agent);
+    // 'coding' / 'api' / 'agent' / 'cli' are explicit picks from the mode menu.
     mode: 'auto',
     backend: 'agent',
     activeModel: '',
@@ -78,6 +84,9 @@
   // budget) or the request hangs, no done/error ever arrives. The watchdog
   // then ends the stuck spinner instead of leaving the chat "生成中" forever.
   var WATCHDOG_MS = 30000;
+  // 编码模式每轮是一次非流式请求，插件最长等 120 s 才返回整段回复，中间没有
+  // token 可推；看门狗放宽到 150 s，避免慢模型被误判成卡死。
+  var CODING_WATCHDOG_MS = 150000;
   var watchdog = null;
 
   /* ---------- bridge ---------- */
@@ -121,8 +130,9 @@
     function streamAnswer(text) {
       var reply = '收到：「' + text.slice(0, 60) + '」\n\n'
         + '这是**预览模式**的模拟回复。真实环境里，这条消息会由 `window.openidea` '
-        + '桥接交给 Rust 插件，再派生为 OpenIDEA 原生 Agent 任务（路线 A），'
-        + '或走 HTTPS API 的 `fetch_stream` 流式输出（路线 B）。\n\n'
+        + '桥接交给 Rust 插件：编码模式由插件自己多轮调用模型并读写项目文件（路线 D），'
+        + '对话模式走 HTTPS API 的 `fetch_stream` 流式输出（路线 B），'
+        + '也可以派生为 OpenIDEA 原生 Agent 任务（路线 A）。\n\n'
         + '```rust\nhost::post_view_message("chat", &reply.to_string())?;\n```\n\n'
         + '- `@` 引用文件会变成上下文芯片\n- `/` 斜杠命令由插件分发\n- `#` 切换后端引擎';
       var i = 0;
@@ -321,12 +331,13 @@
   function armWatchdog() {
     clearWatchdog();
     if (!state.streaming) return;
+    var wait = state.backend === 'coding' ? CODING_WATCHDOG_MS : WATCHDOG_MS;
     watchdog = setTimeout(function () {
       watchdog = null;
       if (!state.streaming) return;
-      showStreamError('等待超时：' + Math.round(WATCHDOG_MS / 1000)
+      showStreamError('等待超时：' + Math.round(wait / 1000)
         + ' 秒内没有收到插件的任何响应，插件可能因超时被宿主重启，或请求已卡住。请重试；若反复出现，请打开 设置 › 插件 查看 AA GUI 状态。');
-    }, WATCHDOG_MS);
+    }, wait);
   }
 
   function setStreaming(on) {
@@ -423,8 +434,8 @@
   /** Derive state.backend from the user's mode pick and the enabled provider. */
   function syncBackend() {
     var has = !!activeProvider();
-    if (!has && state.mode === 'api') state.mode = 'auto';
-    state.backend = state.mode === 'auto' ? (has ? 'api' : 'agent') : state.mode;
+    if (!has && (state.mode === 'api' || state.mode === 'coding')) state.mode = 'auto';
+    state.backend = state.mode === 'auto' ? (has ? 'coding' : 'agent') : state.mode;
   }
 
   /** Models the model picker offers: the provider's main model, its five
@@ -510,10 +521,17 @@
       box.appendChild(b);
     });
     var p = activeProvider();
-    box.appendChild(el('div', 'picker-foot', state.backend === 'agent'
-      ? '原生 Agent 任务由 IDE 的 Agents 窗口审批权限并发送。'
-      : (p ? '当前供应商：' + (state.activeName || p.name || '') + (state.activeModel ? ' · ' + state.activeModel : '')
-        : '还没有启用的供应商。')));
+    var foot;
+    if (state.backend === 'agent') {
+      foot = '原生 Agent 任务由 IDE 的 Agents 窗口审批权限并发送。';
+    } else if (state.backend === 'coding') {
+      foot = '编码模式由 AA GUI 直接读写项目文件（需 project.write 权限），不运行终端命令。'
+        + (p ? '当前供应商：' + (state.activeName || p.name || '') + (state.activeModel ? ' · ' + state.activeModel : '') : '');
+    } else {
+      foot = p ? '当前供应商：' + (state.activeName || p.name || '') + (state.activeModel ? ' · ' + state.activeModel : '')
+        : '还没有启用的供应商。';
+    }
+    box.appendChild(el('div', 'picker-foot', foot));
   }
 
   function renderModelMenu() {
@@ -554,8 +572,8 @@
 
   function chooseMode(id) {
     closeMenus();
-    if (id === 'api' && !activeProvider()) {
-      status('还没有启用的供应商：请点右上角 ⚙ 在设置里启用一个供应商，再选择「对话模式」', 'error');
+    if ((id === 'api' || id === 'coding') && !activeProvider()) {
+      status('还没有启用的供应商：请点右上角 ⚙ 在设置里启用一个供应商，再选择「' + (MODE_LABEL[id] || id) + '」', 'error');
       return;
     }
     state.mode = id;
@@ -565,9 +583,14 @@
     var item = null;
     MODE_ITEMS.forEach(function (it) { if (it.id === id) item = it; });
     var label = item ? item.label : MODE_LABEL[id] || id;
-    status(id === 'api'
-      ? '已切换为「' + label + '」：使用供应商 ' + (state.activeName || '') + (state.activeModel ? ' · ' + state.activeModel : '')
-      : '已切换为「' + label + '」：消息交给 IDE 原生 Agent 窗口，审阅后发送');
+    var sup = '供应商 ' + (state.activeName || '') + (state.activeModel ? ' · ' + state.activeModel : '');
+    if (id === 'coding') {
+      status('已切换为「' + label + '」：AA GUI 将自行读取 / 修改项目文件（' + sup + '）');
+    } else if (id === 'api') {
+      status('已切换为「' + label + '」：使用' + sup);
+    } else {
+      status('已切换为「' + label + '」：消息交给 IDE 原生 Agent 窗口，审阅后发送');
+    }
   }
 
   function chooseModel(id) {
@@ -586,11 +609,12 @@
   function renderBackend() {
     var label = BACKEND_LABEL[state.backend] || state.backend;
     if (state.backend === 'api' && state.activeModel) label = 'API · ' + state.activeModel;
+    if (state.backend === 'coding' && state.activeModel) label = '编码 · ' + state.activeModel;
     $('backend-label').textContent = label;
     $('backend-pill').title = state.activeName ? ('当前供应商：' + state.activeName) : '';
     // The bottom-left pickers mirror the same state.
     $('mode-label').textContent = MODE_LABEL[state.backend] || state.backend;
-    $('mode-ico').className = 'picker-ico' + (state.backend === 'api' ? ' accent' : '');
+    $('mode-ico').className = 'picker-ico' + (state.backend === 'api' || state.backend === 'coding' ? ' accent' : '');
     $('btn-mode').title = '运行模式：' + (MODE_LABEL[state.backend] || state.backend) + '（点击切换）';
     $('model-label').textContent = state.activeModel || '选择模型';
     $('btn-model').title = state.activeModel
@@ -650,8 +674,8 @@
           state.provider = m.state.provider || 'claude';
           // Only the composer's mode pick is restored; snapshots written by
           // older builds have no "mode" and restore as auto.
-          state.mode = (m.state.mode === 'api' || m.state.mode === 'agent' || m.state.mode === 'cli')
-            ? m.state.mode : 'auto';
+          state.mode = (m.state.mode === 'coding' || m.state.mode === 'api'
+            || m.state.mode === 'agent' || m.state.mode === 'cli') ? m.state.mode : 'auto';
           state.chips = Array.isArray(m.state.chips) ? m.state.chips.slice(0, 16) : [];
           renderChips();
           syncBackend();
@@ -761,7 +785,7 @@
       // mode pick is passed through as-is.
       backend: state.mode === 'auto' ? 'auto' : state.backend
     };
-    if (state.backend === 'api' && state.activeModel) payload.model = state.activeModel;
+    if ((state.backend === 'api' || state.backend === 'coding') && state.activeModel) payload.model = state.activeModel;
     post(payload);
     remember();
   }
