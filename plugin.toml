@@ -1,6 +1,6 @@
 id = "chenzhixiang116-collab.aa-gui"
 name = "AA GUI"
-version = "0.1.0"
+version = "0.2.0"
 description = "All Agent GUI — 在 OpenIDEA 右侧工具窗口统一与 Claude Code / Codex / OpenAI 兼容模型对话；编码模式由插件自己执行任务（读取 / 搜索 / 写入项目文件），也支持 @ 文件引用、供应商与模型配置、原生 Agent 派生与流式 API。交互设计借鉴开源 CC GUI（zhukunpenglinyutong/jetbrains-cc-gui，MIT），基于 OpenIDEA 官方 SDK 以 WebAssembly 组件重新实现。"
 license = "MIT"
 homepage = "https://github.com/chenzhixiang116-collab/AA-GUI"
