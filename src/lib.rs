@@ -96,6 +96,11 @@ fn sanitize_snapshot(value: &Value) -> Option<Value> {
     }
     let provider = value.get("provider").and_then(Value::as_str).unwrap_or("claude");
     let backend = value.get("backend").and_then(Value::as_str).unwrap_or("agent");
+    // The run mode picked in the composer: "auto" (decide on send), "api",
+    // "agent" or "cli". Kept in its own key so snapshots written by older
+    // builds (which only had the default "agent" backend) restore as auto.
+    let mode = value.get("mode").and_then(Value::as_str).unwrap_or("auto");
+    let mode = if matches!(mode, "auto" | "api" | "agent" | "cli") { mode } else { "auto" };
     let chips: Vec<Value> = value
         .get("chips")
         .and_then(Value::as_array)
@@ -111,6 +116,7 @@ fn sanitize_snapshot(value: &Value) -> Option<Value> {
         "version": 1,
         "provider": provider,
         "backend": backend,
+        "mode": mode,
         "chips": chips
     }))
 }
@@ -175,19 +181,27 @@ fn extract_delta(provider: &str, event: &Value) -> String {
     }
 }
 
-/// Decide which backend a `send` actually uses. A provider enabled in the
-/// AA GUI settings panel *is* an API endpoint (Base URL / model / key), so it
-/// wins over the page's default "agent": sending with it must call the API,
-/// not open a native Agent task (which needs an Agent provider configured in
-/// the IDE and ignores the panel entirely). CLI stays unimplemented.
+/// Decide which backend a `send` actually uses.
+///
+/// The mode picker in the composer sends what the user chose: `api` (chat
+/// with the enabled provider's endpoint), `agent` (hand the prompt to a
+/// native Agent task) or `cli`. Anything else (`auto`, or a missing field)
+/// means "decide for me": a provider enabled in the AA GUI settings panel
+/// *is* an API endpoint (Base URL / model / key), so it wins over the IDE
+/// setting's default `agent`; without one the native Agent route is used,
+/// unless the IDE setting itself says `api`.
 fn decide_backend(has_active_provider: bool, requested: &str, ide_backend: &str) -> &'static str {
-    if requested == "cli" {
-        return "cli";
-    }
-    if has_active_provider || requested == "api" || ide_backend == "api" {
-        "api"
-    } else {
-        "agent"
+    match requested {
+        "cli" => "cli",
+        "api" => "api",
+        "agent" => "agent",
+        _ => {
+            if has_active_provider || ide_backend == "api" {
+                "api"
+            } else {
+                "agent"
+            }
+        }
     }
 }
 
@@ -373,10 +387,12 @@ fn sanitize_settings(raw: &Value) -> Value {
 
 fn active_provider(cfg: &Value) -> Option<Value> {
     let id = cfg["activeId"].as_str()?;
+    // A provider whose "启用此供应商" switch is off is not active, even if a
+    // stale activeId still points at it.
     cfg["providers"]
         .as_array()?
         .iter()
-        .find(|p| p["id"].as_str() == Some(id))
+        .find(|p| p["id"].as_str() == Some(id) && p["enabled"].as_bool() != Some(false))
         .cloned()
 }
 
@@ -557,16 +573,29 @@ impl Main {
     /// would otherwise kill the instance on any reply slower than 5 s. Each
     /// `report` / `is_cancelled` renews the 60 s task budget, so a stream that
     /// keeps producing tokens (or is still being polled) is never cut off.
-    fn route_api(&mut self, view: &str, provider: &str, prompt: &str) -> Result<(), Error> {
-        // A provider enabled in the custom settings panel wins over the
-        // IDE-owned setting for model, base URL and secret name.
+    fn route_api(
+        &mut self,
+        view: &str,
+        provider: &str,
+        prompt: &str,
+        model_override: Option<&str>,
+    ) -> Result<(), Error> {
+        // A model picked in the composer wins; then the active provider's main
+        // model; then the IDE-owned setting. A provider enabled in the custom
+        // settings panel also wins for base URL and secret name.
         let cfg = self.settings();
         let active = active_provider(&cfg);
-        let model = active
-            .as_ref()
-            .and_then(|p| p["model"].as_str())
+        let model = model_override
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
+            .or_else(|| {
+                active
+                    .as_ref()
+                    .and_then(|p| p["model"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| {
                 setting_or(
                     "model",
@@ -806,12 +835,17 @@ impl Main {
             .map(str::to_string)
             .unwrap_or_else(|| ide_backend.clone());
         let backend = decide_backend(active.is_some(), &requested, &ide_backend).to_string();
+        // Optional per-message model override from the composer's model picker.
+        let model_override: Option<String> = m["model"]
+            .as_str()
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty());
         let prompt = self.build_prompt(&text, &context, ctx);
         self.record("user", &text);
         self.streaming = true;
         self.cancel_requested = false;
         let result = match backend.as_str() {
-            "api" => self.route_api(view, &provider, &prompt),
+            "api" => self.route_api(view, &provider, &prompt, model_override.as_deref()),
             "cli" => push(view, json!({
                 "op": "error",
                 "message": "路线 C（本机 CLI）尚未实现，请在设置中切换后端"
@@ -1125,6 +1159,52 @@ impl Views for Main {
                     }
                 }
             }
+            Some("set-active-model") => {
+                // The composer's model picker: switch the active provider's
+                // main model to a model listed in its modelMap / custom models.
+                let model: String = m["model"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(120)
+                    .collect();
+                if model.is_empty() {
+                    push(view, json!({ "op": "status", "text": "模型 ID 为空，未切换" }))?;
+                } else {
+                    let mut cfg = self.settings();
+                    let active_id = cfg["activeId"].as_str().unwrap_or("").to_string();
+                    let mut changed = false;
+                    if !active_id.is_empty() {
+                        if let Some(list) = cfg["providers"].as_array_mut() {
+                            for p in list.iter_mut() {
+                                if p["id"].as_str() == Some(active_id.as_str()) {
+                                    p["model"] = json!(model);
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        match self.write_settings(&cfg) {
+                            Ok(()) => push(view, json!({
+                                "op": "settings-saved",
+                                "message": format!("已切换模型：{model}")
+                            }))?,
+                            Err(err) => push(view, json!({
+                                "op": "status",
+                                "text": format!("切换模型失败：{err}")
+                            }))?,
+                        }
+                    } else {
+                        push(view, json!({
+                            "op": "status",
+                            "text": "还没有启用的供应商，无法切换模型：请先在设置里启用一个供应商"
+                        }))?;
+                    }
+                }
+            }
             Some("export-settings") => {
                 let text = serde_json::to_string_pretty(&self.settings()).unwrap_or_default();
                 let msg = if host::copy_to_clipboard(&text).is_ok() {
@@ -1214,6 +1294,15 @@ mod tests {
         assert!(clean.get("draft").is_none());
         assert!(clean.get("apiKey").is_none());
         assert!(sanitize_snapshot(&json!({ "version": 2, "chips": [] })).is_none());
+
+        // Mode picked in the composer is kept; junk falls back to auto and an
+        // old snapshot without "mode" restores as auto (never as a pinned agent).
+        let picked = sanitize_snapshot(&json!({ "version": 1, "mode": "agent", "chips": [] })).unwrap();
+        assert_eq!(picked["mode"], "agent");
+        let junk = sanitize_snapshot(&json!({ "version": 1, "mode": "rm -rf /", "chips": [] })).unwrap();
+        assert_eq!(junk["mode"], "auto");
+        let legacy = sanitize_snapshot(&json!({ "version": 1, "backend": "agent" })).unwrap();
+        assert_eq!(legacy["mode"], "auto");
     }
 
     #[test]
@@ -1365,14 +1454,34 @@ mod tests {
     }
 
     #[test]
-    fn configured_provider_always_routes_to_the_api() {
-        // A provider enabled in the panel is an API endpoint: even though the
-        // page still says "agent" (its default), sending must call the API.
-        assert_eq!(decide_backend(true, "agent", "agent"), "api");
-        assert_eq!(decide_backend(false, "agent", "agent"), "agent");
+    fn mode_picker_choices_are_honoured_and_auto_prefers_the_provider() {
+        // auto (or a missing field) with an enabled provider → API, because a
+        // provider in the panel is an API endpoint. This is what the page
+        // sends by default and what used to silently hit the agent route.
+        assert_eq!(decide_backend(true, "auto", "agent"), "api");
+        assert_eq!(decide_backend(true, "", "agent"), "api");
+        assert_eq!(decide_backend(false, "auto", "agent"), "agent");
+        assert_eq!(decide_backend(false, "auto", "api"), "api");
+        // Explicit picker choices win, even against an enabled provider:
+        // "agent" is the composer's 原生 Agent 任务 mode.
+        assert_eq!(decide_backend(true, "agent", "agent"), "agent");
+        assert_eq!(decide_backend(true, "api", "agent"), "api");
         assert_eq!(decide_backend(false, "api", "agent"), "api");
-        assert_eq!(decide_backend(false, "agent", "api"), "api");
         assert_eq!(decide_backend(true, "cli", "agent"), "cli");
+    }
+
+    #[test]
+    fn disabled_provider_is_not_active() {
+        let cfg = sanitize_settings(&json!({
+            "activeId": "p1",
+            "providers": [{ "id": "p1", "enabled": false, "model": "deepseek-v4-flash" }]
+        }));
+        assert!(active_provider(&cfg).is_none());
+        let cfg = sanitize_settings(&json!({
+            "activeId": "p1",
+            "providers": [{ "id": "p1", "enabled": true, "model": "deepseek-v4-flash" }]
+        }));
+        assert_eq!(active_provider(&cfg).unwrap()["model"], "deepseek-v4-flash");
     }
 
     #[test]

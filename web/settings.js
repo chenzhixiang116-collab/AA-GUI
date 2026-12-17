@@ -630,10 +630,10 @@
 
   /* ------------------------------ public API ------------------------------ */
 
-  function open() {
+  function open(which) {
     $('chat-view').hidden = true;
     $('settings-view').hidden = false;
-    setPage('main');
+    setPage(which === 'models' ? 'models' : 'main');
     note('');
     post({ op: 'get-settings' });
   }

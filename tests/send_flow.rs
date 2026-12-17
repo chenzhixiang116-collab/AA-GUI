@@ -21,6 +21,7 @@ fn caps() -> Vec<&'static str> {
         "project.read",
         "editor.read",
         "clipboard",
+        "agents",
         "net.http:192.168.11.150",
         "net:192.168.11.150",
     ]
@@ -64,9 +65,23 @@ fn install(model: &str, with_secret: bool) -> MockHost {
 }
 
 fn send(main: &mut Main, mock: &MockHost, text: &str) {
+    // What the page sends in its default "auto" mode.
+    send_payload(main, mock, json!({ "op": "send", "text": text, "backend": "auto", "provider": "claude" }));
+}
+
+fn send_payload(main: &mut Main, mock: &MockHost, msg: Value) {
     let ctx = mock.invocation();
-    let msg = json!({ "op": "send", "text": text, "backend": "agent", "provider": "claude" });
     main.handle("chat", ViewEvent::Message(msg.to_string()), &ctx).unwrap();
+}
+
+fn op(main: &mut Main, mock: &MockHost, msg: Value) {
+    send_payload(main, mock, msg);
+}
+
+fn stored_settings(mock: &MockHost) -> Value {
+    let _ = mock;
+    let raw = host::storage::get(SETTINGS_KEY).unwrap().unwrap();
+    serde_json::from_str(&raw).unwrap()
 }
 
 fn view_ops(mock: &MockHost) -> Vec<Value> {
@@ -223,4 +238,69 @@ fn missing_secret_asks_for_authorisation_before_any_request() {
     assert_eq!(err["capability"], "secrets");
     assert_eq!(mock.fetches(), 0);
     assert!(mock.tasks().is_empty(), "no task is opened when nothing is sent");
+}
+
+#[test]
+fn native_agent_mode_is_honoured_even_with_a_provider_enabled() {
+    // The composer's mode picker can pin 原生 Agent 任务: the prompt then goes
+    // to the IDE's native Agent task, not to the provider's HTTP endpoint.
+    let mock = install("deepseek-v4-flash", true);
+    mock.on_fetch(|_| panic!("native Agent mode must not call the provider API"));
+    let mut main = Main::default();
+    main.activate(&Context::default()).unwrap();
+    send_payload(
+        &mut main,
+        &mock,
+        json!({ "op": "send", "text": "重构这个函数", "backend": "agent", "provider": "claude" }),
+    );
+
+    assert_eq!(mock.requests().len(), 0, "no API request in native Agent mode");
+    let tasks = mock.agent_tasks();
+    assert_eq!(tasks.len(), 1, "the prompt was handed to a native Agent task");
+    assert_eq!(tasks[0].prompt, "重构这个函数");
+    let ops = view_ops(&mock);
+    assert!(ops.iter().any(|m| m["op"] == "done"), "done closes the turn: {ops:?}");
+    assert!(!ops.iter().any(|m| m["op"] == "error"));
+    assert!(mock.tasks().iter().all(|t| t.ended), "the task wrapper is closed");
+}
+
+#[test]
+fn composer_model_picker_overrides_the_request_and_persists_on_the_provider() {
+    // 1) a per-message model override wins over the provider's main model
+    let mock = install("deepseek-v4-pro", true);
+    mock.on_fetch(|req| {
+        let body: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["model"], "deepseek-v4-flash", "the picked model must be sent");
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: sse_body(),
+        })
+    });
+    let mut main = Main::default();
+    main.activate(&Context::default()).unwrap();
+    send_payload(
+        &mut main,
+        &mock,
+        json!({ "op": "send", "text": "ping", "backend": "auto", "model": "deepseek-v4-flash" }),
+    );
+    assert_eq!(mock.requests().len(), 1);
+    assert!(view_ops(&mock).iter().any(|m| m["op"] == "done"));
+
+    // 2) set-active-model writes the pick into the active provider
+    op(&mut main, &mock, json!({ "op": "set-active-model", "model": "deepseek-v4-flash" }));
+    assert_eq!(stored_settings(&mock)["providers"][0]["model"], "deepseek-v4-flash");
+    let saved = view_ops(&mock).into_iter().any(|m| {
+        m["op"] == "settings-saved"
+            && m["message"].as_str().unwrap_or("").contains("deepseek-v4-flash")
+    });
+    assert!(saved, "the page is told the model was saved");
+
+    // 3) the next plain send uses the persisted model without any override
+    send(&mut main, &mock, "again");
+    assert_eq!(mock.requests().len(), 2);
+
+    // 4) an empty pick changes nothing
+    op(&mut main, &mock, json!({ "op": "set-active-model", "model": "   " }));
+    assert_eq!(stored_settings(&mock)["providers"][0]["model"], "deepseek-v4-flash");
 }

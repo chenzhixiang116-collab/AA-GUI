@@ -300,6 +300,89 @@ svg { display: block; }
 .hint { display: none; font-size: 10px; color: var(--muted); white-space: nowrap; }
 @media (min-width: 560px) { .hint { display: inline; } }
 .action-group.right { flex-shrink: 0; }
+.action-group.left { flex: 1 1 auto; min-width: 0; }
+
+/* Mode / model pickers, bottom-left of the composer (mirrors CC GUI). */
+.picker { position: relative; flex: 0 1 auto; min-width: 0; }
+.picker-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  max-width: 100%; min-width: 0; overflow: hidden;
+  border: 0; border-radius: 5px; background: transparent;
+  color: var(--muted); font-size: 11px; padding: 3px 5px;
+}
+.picker-btn:hover, .picker-btn.open { background: var(--hover); color: var(--strong); }
+.picker-ico { display: inline-flex; flex: 0 0 auto; color: var(--muted); }
+.picker-ico.accent { color: var(--accent); }
+.picker-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.picker-text.mono { font-family: var(--font-mono); font-size: 10.5px; }
+.picker-btn .caret { flex: 0 0 auto; opacity: .7; }
+#model-picker.empty .picker-text {
+  font-family: var(--font-ui); font-size: 11px; color: var(--muted);
+}
+.picker-menu {
+  position: absolute; left: 0; bottom: calc(100% + 6px);
+  width: 270px; max-width: calc(100vw - 24px);
+  max-height: 320px; overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--elevated);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .28);
+  z-index: 30;
+}
+#model-menu { width: 236px; }
+.picker-head {
+  font-size: 10px; color: var(--muted);
+  padding: 3px 7px 5px; letter-spacing: .03em;
+}
+.picker-item {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%;
+  border: 0; border-radius: 7px; background: transparent;
+  padding: 7px; text-align: left; color: var(--fg);
+}
+.picker-item:hover { background: var(--hover); }
+.picker-item.active { background: var(--selected); }
+.pi-ico {
+  flex: 0 0 20px; width: 20px; height: 20px; margin-top: 1px;
+  display: grid; place-items: center; color: var(--muted);
+}
+.picker-item.active .pi-ico { color: var(--accent); }
+.pi-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
+.pi-title {
+  font-size: 12px; font-weight: 600; color: var(--strong);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pi-title.mono { font-family: var(--font-mono); font-size: 11.5px; }
+.pi-desc { font-size: 10.5px; color: var(--muted); line-height: 1.45; }
+.pi-check { flex: 0 0 14px; width: 14px; color: var(--accent); font-size: 12px; font-weight: 700; }
+.picker-empty { padding: 6px 7px 8px; font-size: 11px; color: var(--muted); line-height: 1.5; }
+.picker-foot {
+  border-top: 1px solid var(--border); margin-top: 4px;
+  padding: 6px 7px 2px; font-size: 10px; color: var(--muted); line-height: 1.5;
+}
+.picker-item.manage {
+  align-items: center; margin-top: 4px;
+  border-top: 1px solid var(--border); border-radius: 0 0 7px 7px;
+  padding-top: 8px;
+}
+.picker-item.manage .pi-ico { font-size: 13px; }
+.picker-item.manage .pi-title { font-weight: 550; }
+@media (max-width: 430px) {
+  #model-picker .picker-text { max-width: 88px; }
+  /* Narrow tool window: the mode + model pickers share the row with send, so
+     选区 / Diff fall back to icon-only (their title tooltips still explain). */
+  #btn-selection, #btn-diff { font-size: 0; gap: 0; padding: 3px 4px; }
+  #btn-selection svg, #btn-diff svg { width: 14px; height: 14px; }
+  #model-menu { width: 200px; }
+  .composer-actions { gap: 4px; padding: 4px 4px 6px; }
+}
+@media (max-width: 350px) {
+  /* Very narrow: the mode picker keeps its icon (tooltip still explains), the
+     model name keeps as much room as possible so it is not cut to "deepsee…". */
+  #mode-picker .picker-text { display: none; }
+  #model-picker .picker-text { max-width: 104px; }
+  .picker-btn { padding: 3px 3px; gap: 3px; }
+  .action-group.left { gap: 2px; }
+}
 .send-btn, .stop-btn {
   border: 0; border-radius: 6px; padding: 4px 12px;
   font-size: 11.5px; font-weight: 600;

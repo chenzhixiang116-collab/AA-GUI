@@ -32,13 +32,36 @@
   ];
   var PREVIEW_FILES = ['src/lib.rs', 'web/app.js', 'plugin.toml', 'Cargo.toml', 'settings.schema.json'];
   var BACKEND_LABEL = { agent: 'Native Agent', api: 'HTTPS API', cli: 'Local CLI' };
+  var MODE_LABEL = { api: '对话模式', agent: '原生 Agent', cli: 'CLI' };
+  // What the bottom-left mode picker offers. These are the routes this plugin
+  // can actually take: the open-source 5 permission modes belong to Claude
+  // Code's tool approval, which the API route does not have (no tools) and the
+  // native Agent route leaves entirely to the IDE's Agents window (the host's
+  // start_agent_task has no permission-mode field).
+  var MODE_ITEMS = [
+    {
+      id: 'api', label: '对话模式',
+      desc: '流式请求启用中的供应商（Base URL · 模型 · 密钥），直接回复，不调用本地工具',
+      icon: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 3v-4.6A7.5 7.5 0 0 1 8.5 4h4A7.5 7.5 0 0 1 20 11.5Z"/><path d="M9 10h6M9 13.5h3.5"/></svg>'
+    },
+    {
+      id: 'agent', label: '原生 Agent 任务',
+      desc: '把提示词交给 IDE 原生 Agent 窗口，由它审批权限并执行；不经过供应商配置',
+      icon: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.3L20 10l-5.8 1.7L12 17l-2.2-5.3L4 10l5.8-1.7L12 3Z"/><path d="M18 16l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2Z"/></svg>'
+    }
+  ];
+  var MODEL_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>';
 
   var state = {
     version: 1,
     provider: 'claude',
+    // 'auto' lets the plugin decide (enabled provider → api, none → agent);
+    // 'api' / 'agent' / 'cli' are explicit picks from the mode menu.
+    mode: 'auto',
     backend: 'agent',
     activeModel: '',
     activeName: '',
+    settings: null,
     chips: [],
     messages: [],
     contextFiles: [],
@@ -140,6 +163,17 @@
             settings = m.settings;
             later(function () { emit({ op: 'settings-saved', message: '预览模式：配置仅存于内存，刷新即丢失' }); }, 30);
             break;
+          case 'set-active-model': {
+            var hit = null;
+            (settings.providers || []).forEach(function (p) { if (p.id === settings.activeId) hit = p; });
+            if (hit) {
+              hit.model = String(m.model || '');
+              later(function () { emit({ op: 'settings-saved', message: '预览模式：模型已切换为 ' + hit.model }); }, 30);
+            } else {
+              emit({ op: 'status', text: '还没有启用的供应商，无法切换模型' });
+            }
+            break;
+          }
           case 'export-settings':
             later(function () { emit({ op: 'status', text: '预览模式：导出需 clipboard 能力，由 Rust 层复制到剪贴板' }); }, 40);
             break;
@@ -342,6 +376,7 @@
         version: 1,
         provider: state.provider,
         backend: state.backend,
+        mode: state.mode,
         chips: state.chips
       }
     });
@@ -368,30 +403,208 @@
     });
   }
 
+  /* ---------- mode & model pickers (bottom-left of the composer) ---------- */
+
+  function activeProvider() {
+    var s = state.settings;
+    if (!s || !Array.isArray(s.providers) || !s.activeId) return null;
+    var hit = null;
+    s.providers.forEach(function (p) { if (p && p.id === s.activeId) hit = p; });
+    return hit && hit.enabled !== false ? hit : null;
+  }
+
+  /** Derive state.backend from the user's mode pick and the enabled provider. */
+  function syncBackend() {
+    var has = !!activeProvider();
+    if (!has && state.mode === 'api') state.mode = 'auto';
+    state.backend = state.mode === 'auto' ? (has ? 'api' : 'agent') : state.mode;
+  }
+
+  /** Models the model picker offers: the provider's main model, its five
+   * modelMap aliases (Sonnet / Opus / Haiku / Fable / 推理) and the custom
+   * models registered in the settings panel, de-duplicated. */
+  function modelChoices() {
+    var out = [];
+    var seen = {};
+    function add(id, tag) {
+      id = String(id == null ? '' : id).trim();
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      out.push({ id: id, tag: tag || '' });
+    }
+    var p = activeProvider();
+    if (p) {
+      add(p.model, '主模型');
+      var mm = p.modelMap || {};
+      [['sonnet', 'Sonnet'], ['opus', 'Opus'], ['haiku', 'Haiku'], ['fable', 'Fable'], ['reasoning', '推理']]
+        .forEach(function (pair) { add(mm[pair[0]], pair[1] + ' 映射'); });
+    }
+    var s = state.settings;
+    ((s && s.models) || []).forEach(function (m) { if (m) add(m.modelId, m.name || '自定义模型'); });
+    return out;
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  function closeMenus() {
+    ['mode', 'model'].forEach(function (which) {
+      var menu = $(which + '-menu');
+      if (menu) menu.hidden = true;
+      var btn = $('btn-' + which);
+      if (btn) {
+        if (btn.classList) btn.classList.remove('open');
+        if (btn.setAttribute) btn.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+
+  function toggleMenu(which) {
+    var menu = $(which + '-menu');
+    var opening = menu.hidden;
+    closeMenus();
+    if (!opening) return;
+    if (which === 'mode') renderModeMenu(); else renderModelMenu();
+    menu.hidden = false;
+    var btn = $('btn-' + which);
+    if (btn) {
+      if (btn.classList) btn.classList.add('open');
+      if (btn.setAttribute) btn.setAttribute('aria-expanded', 'true');
+    }
+  }
+
+  function renderModeMenu() {
+    var box = $('mode-menu');
+    clearNode(box);
+    box.appendChild(el('div', 'picker-head', '运行模式'));
+    MODE_ITEMS.forEach(function (item) {
+      var on = state.backend === item.id;
+      var b = el('button', 'picker-item mode' + (on ? ' active' : ''));
+      b.type = 'button';
+      b.setAttribute('role', 'menuitemradio');
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+      var ico = el('span', 'pi-ico');
+      ico.innerHTML = item.icon;
+      var main = el('span', 'pi-main');
+      main.appendChild(el('span', 'pi-title', item.label));
+      main.appendChild(el('span', 'pi-desc', item.desc));
+      b.appendChild(ico);
+      b.appendChild(main);
+      b.appendChild(el('span', 'pi-check', on ? '✓' : ''));
+      b.onclick = function () { chooseMode(item.id); };
+      box.appendChild(b);
+    });
+    var p = activeProvider();
+    box.appendChild(el('div', 'picker-foot', state.backend === 'agent'
+      ? '原生 Agent 任务由 IDE 的 Agents 窗口审批权限并发送。'
+      : (p ? '当前供应商：' + (state.activeName || p.name || '') + (state.activeModel ? ' · ' + state.activeModel : '')
+        : '还没有启用的供应商。')));
+  }
+
+  function renderModelMenu() {
+    var box = $('model-menu');
+    clearNode(box);
+    box.appendChild(el('div', 'picker-head', '模型（写入当前供应商的主模型）'));
+    var choices = modelChoices();
+    if (!choices.length) {
+      box.appendChild(el('div', 'picker-empty', '还没有可用模型：先在设置里启用一个供应商，或登记自定义模型。'));
+    }
+    choices.forEach(function (c) {
+      var on = c.id === state.activeModel;
+      var b = el('button', 'picker-item model' + (on ? ' active' : ''));
+      b.type = 'button';
+      b.setAttribute('role', 'menuitemradio');
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+      var ico = el('span', 'pi-ico');
+      ico.innerHTML = MODEL_ICON;
+      var main = el('span', 'pi-main');
+      main.appendChild(el('span', 'pi-title mono', c.id));
+      main.appendChild(el('span', 'pi-desc', c.tag || '模型'));
+      b.appendChild(ico);
+      b.appendChild(main);
+      b.appendChild(el('span', 'pi-check', on ? '✓' : ''));
+      b.onclick = function () { chooseModel(c.id); };
+      box.appendChild(b);
+    });
+    var manage = el('button', 'picker-item manage');
+    manage.type = 'button';
+    manage.appendChild(el('span', 'pi-ico', '＋'));
+    manage.appendChild(el('span', 'pi-main pi-title', '管理 / 添加模型…'));
+    manage.onclick = function () {
+      closeMenus();
+      if (window.AAGUISettings) window.AAGUISettings.open('models');
+    };
+    box.appendChild(manage);
+  }
+
+  function chooseMode(id) {
+    closeMenus();
+    if (id === 'api' && !activeProvider()) {
+      status('还没有启用的供应商：请点右上角 ⚙ 在设置里启用一个供应商，再选择「对话模式」', 'error');
+      return;
+    }
+    state.mode = id;
+    syncBackend();
+    renderBackend();
+    remember();
+    var item = null;
+    MODE_ITEMS.forEach(function (it) { if (it.id === id) item = it; });
+    var label = item ? item.label : MODE_LABEL[id] || id;
+    status(id === 'api'
+      ? '已切换为「' + label + '」：使用供应商 ' + (state.activeName || '') + (state.activeModel ? ' · ' + state.activeModel : '')
+      : '已切换为「' + label + '」：消息交给 IDE 原生 Agent 窗口，审阅后发送');
+  }
+
+  function chooseModel(id) {
+    closeMenus();
+    if (!id) return;
+    if (!activeProvider()) {
+      status('还没有启用的供应商，无法切换模型：请先在设置里启用一个供应商', 'error');
+      return;
+    }
+    state.activeModel = id;
+    renderBackend();
+    post({ op: 'set-active-model', model: id });
+    status('模型已切换为 ' + id + '（已写入当前供应商）');
+  }
+
   function renderBackend() {
     var label = BACKEND_LABEL[state.backend] || state.backend;
     if (state.backend === 'api' && state.activeModel) label = 'API · ' + state.activeModel;
     $('backend-label').textContent = label;
     $('backend-pill').title = state.activeName ? ('当前供应商：' + state.activeName) : '';
+    // The bottom-left pickers mirror the same state.
+    $('mode-label').textContent = MODE_LABEL[state.backend] || state.backend;
+    $('mode-ico').className = 'picker-ico' + (state.backend === 'api' ? ' accent' : '');
+    $('btn-mode').title = '运行模式：' + (MODE_LABEL[state.backend] || state.backend) + '（点击切换）';
+    $('model-label').textContent = state.activeModel || '选择模型';
+    $('btn-model').title = state.activeModel
+      ? ('当前模型：' + state.activeModel + (state.activeName ? ' · ' + state.activeName : ''))
+      : '选择模型（需先在设置里启用供应商）';
+    $('model-picker').classList.toggle('empty', !state.activeModel);
   }
 
   /** Mirror the settings panel: a provider that is enabled there is an API
-   * endpoint (Base URL / model / key), so chat must use the API backend
-   * instead of opening a native Agent task. */
+   * endpoint (Base URL / model / key), so the default "auto" mode uses the API
+   * backend instead of opening a native Agent task. An explicit mode pick
+   * from the mode menu is kept. */
   function applySettings(s) {
     if (!s || !Array.isArray(s.providers)) return;
-    var active = null;
-    s.providers.forEach(function (p) { if (p && p.id === s.activeId) active = p; });
-    if (active) {
-      state.backend = 'api';
-      state.activeModel = active.model || '';
-      state.activeName = active.name || '';
-    } else {
-      state.activeModel = '';
-      state.activeName = '';
-      if (state.backend === 'api') state.backend = 'agent';
-    }
+    state.settings = s;
+    var active = activeProvider();
+    state.activeModel = active ? String(active.model || '') : '';
+    state.activeName = active ? String(active.name || '') : '';
+    syncBackend();
     renderBackend();
+    if ($('model-menu') && !$('model-menu').hidden) renderModelMenu();
   }
 
   /* ---------- incoming protocol ---------- */
@@ -428,9 +641,13 @@
       case 'restore':
         if (m.state && m.state.version === 1) {
           state.provider = m.state.provider || 'claude';
-          state.backend = m.state.backend || 'agent';
+          // Only the composer's mode pick is restored; snapshots written by
+          // older builds have no "mode" and restore as auto.
+          state.mode = (m.state.mode === 'api' || m.state.mode === 'agent' || m.state.mode === 'cli')
+            ? m.state.mode : 'auto';
           state.chips = Array.isArray(m.state.chips) ? m.state.chips.slice(0, 16) : [];
           renderChips();
+          syncBackend();
           renderBackend();
         }
         break;
@@ -510,11 +727,7 @@
     if (/^\/agent\b/.test(text)) {
       el.value = '';
       autoGrow();
-      if (state.activeName || state.activeModel) {
-        status('已启用供应商「' + (state.activeName || state.activeModel) + '」，消息走 API 后端；要派发原生 Agent 任务，请先在设置里停用该供应商');
-      } else {
-        state.backend = 'agent'; renderBackend(); remember();
-      }
+      chooseMode('agent');
       return;
     }
     if (/^\/explain\b/.test(text)) { text = '解释当前选中的代码'; }
@@ -532,13 +745,17 @@
     showEmpty(false);
     setStreaming(true);
     scrollToBottom();
-    post({
+    var payload = {
       op: 'send',
       text: text,
       context: chips.map(function (c) { return { path: c.path }; }),
       provider: state.provider,
-      backend: state.backend
-    });
+      // "auto" lets the plugin decide (enabled provider → api); an explicit
+      // mode pick is passed through as-is.
+      backend: state.mode === 'auto' ? 'auto' : state.backend
+    };
+    if (state.backend === 'api' && state.activeModel) payload.model = state.activeModel;
+    post(payload);
     remember();
   }
 
@@ -660,6 +877,16 @@
   $('btn-settings').onclick = function () { window.AAGUISettings.open(); };
   $('btn-selection').onclick = function () { post({ op: 'ask-selection' }); };
   $('btn-diff').onclick = openDiff;
+  $('btn-mode').onclick = function () { toggleMenu('mode'); };
+  $('btn-model').onclick = function () { toggleMenu('model'); };
+  document.addEventListener('click', function (e) {
+    var t = e && e.target;
+    while (t && t !== document && t.classList) {
+      if (t.classList.contains('picker')) return;
+      t = t.parentNode;
+    }
+    closeMenus();
+  });
   Array.prototype.forEach.call(document.querySelectorAll('.shortcut'), function (b) {
     b.onclick = function () { $('input').value = b.dataset.prompt; autoGrow(); send(); };
   });
@@ -675,10 +902,14 @@
 
   $('mode-tag').textContent = realBridge ? 'IDE' : '预览';
   renderChips();
+  syncBackend();
   renderBackend();
   window.AAGUISettings.init({ post: post });
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && window.AAGUISettings.isOpen()) window.AAGUISettings.close();
+    if (e.key === 'Escape') {
+      if (!$('mode-menu').hidden || !$('model-menu').hidden) { closeMenus(); return; }
+      if (window.AAGUISettings.isOpen()) window.AAGUISettings.close();
+    }
   });
   onMessage(handleMessage);
   post({ op: 'ready' });
