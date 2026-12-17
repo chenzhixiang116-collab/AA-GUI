@@ -674,7 +674,16 @@
       b.onclick = function () { tab = b.dataset.tab; renderTabs(); };
     });
     $('btn-settings-back').onclick = function () { close(); };
-    $('btn-native-settings').onclick = function () { post({ op: 'open-settings' }); };
+    $('btn-native-settings').onclick = function () { post({ op: 'open-settings', page: 'general' }); };
+    // Host approval for custom gateways (net.http:setting:apiBaseUrl) can only
+    // happen in the IDE's own settings, so jump straight to the page that has
+    // the API Base URL field, or to the permission list with pending hosts.
+    if ($('btn-auth-tip-general')) {
+      $('btn-auth-tip-general').onclick = function () { post({ op: 'open-settings', page: 'general' }); };
+    }
+    if ($('btn-auth-tip-perms')) {
+      $('btn-auth-tip-perms').onclick = function () { post({ op: 'open-permissions' }); };
+    }
     $('btn-manage-models').onclick = function () { setPage('models'); note(''); };
     $('btn-models-back').onclick = function () { setPage('main'); note(''); };
     $('btn-add-provider').onclick = function () { openProviderModal(null); };

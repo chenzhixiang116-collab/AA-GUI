@@ -44,7 +44,7 @@ cc-gui-oi/
 
 ```sh
 cd cc-gui-oi
-cargo test                    # 13 个单测 + 7 个集成测试（tests/send_flow.rs），SDK 自带模拟宿主，不启动 IDE
+cargo test                    # 14 个单测 + 7 个集成测试（tests/send_flow.rs），SDK 自带模拟宿主，不启动 IDE
 openidea-plugin build         # cargo build --release --target wasm32-wasip2 → dist/plugin.wasm，然后自动 check
 openidea-plugin check         # 按安装规则校验清单、贡献点、SVG 与组件
 openidea-plugin pack          # 未签名包，本地调试用
@@ -90,7 +90,7 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 
 **配置存在哪**：官方明确 `Custom web settings pages are unsupported; use a plugin view for other custom UI`，且设置值由 IDE 管理、插件无权写入（`host::setting*` 只读）。因此自定义面板的配置走插件自己的 `storage` 能力，键 `aa-gui/settings/v1`；`sanitize_settings()` 先对字段白名单化（限长、限 64 条、`secretName` 只认清单里声明的两个），再 `host::storage::set`。API Key 不进 storage：只记录 `secretName` 与展示片段，密钥本体仍由系统钥匙串经 `{{secret:...}}` 注入请求头。
 
-**与聊天联动**：`send()` 取「启用中」供应商决定 `provider`（`api_provider_of`：kind → claude/openai），`route_api()` 用它的 `model` 覆盖默认模型、用 `secretName` 选请求头、用 `baseUrl` 拼出实际请求地址（空则回落官方端点）。自定义 `baseUrl` 的访问权限走**由设置派生**的能力：`net:setting:apiBaseUrl`（HTTPS）与 `net.http:setting:apiBaseUrl`（明文 HTTP，API 1.18）——用户在 IDE 原生设置 **AA GUI › General › API Base URL** 填入同一主机并批准后，该主机（所有端口）才可访问；未批准时 `fetch_stream` 返回 `Denied`，插件回一条可操作的中文错误，说明去哪个设置项填地址。`settings/general.json` 里新增了 `apiBaseUrl`（`when backend = api`）；`apiTimeoutMs` 现在也真的用作 `req.timeout_ms`。鉴权头：OpenAI 或 `authMode = bearer` 用 `Authorization: Bearer {{secret:…}}`，否则 `x-api-key: {{secret:…}}`；自定义网关默认 Bearer，与 Claude Code 的 `ANTHROPIC_AUTH_TOKEN` 行为一致。
+**与聊天联动**：`send()` 取「启用中」供应商决定 `provider`（`api_provider_of`：kind → claude/openai），`route_api()` 用它的 `model` 覆盖默认模型、用 `secretName` 选请求头、用 `baseUrl` 拼出实际请求地址（空则回落官方端点）。自定义 `baseUrl` 的访问权限走**由设置派生**的能力：`net:setting:apiBaseUrl`（HTTPS）与 `net.http:setting:apiBaseUrl`（明文 HTTP，API 1.18）——用户在 IDE 原生设置 **AA GUI › General › API Base URL** 填入同一主机并保存/应用（或在 设置 › 插件 › AA GUI 的权限列表里对「待批准」的主机点允许）后，该主机（所有端口）才可访问；未批准时 `fetch_stream` 返回 `Denied`，插件回一条可操作的中文错误（带 `page: "general"`，气泡上有「打开通用设置」「打开权限页」两个按钮）。**为什么以前找不到这个设置项**：宿主设置 schema 里的 `apiBaseUrl` 原来带 `when: { key: "backend", equals: "api" }`，而原生 `backend` 默认是 `agent`；可 `auto` 模式下只要插件面板里有启用中的供应商就会走 API，于是错误提示让人去 General 找一个被 `when` 藏起来的字段。现在 `apiBaseUrl`（连同 `apiTimeoutMs`）已去掉 `when`，General 页始终显示；`open-settings` 也改为接收 `{page: "general"|"providers"|"models"}`，缺省/非法值一律落到 `general`（之前硬编码 `providers`，正好避开了要用户去的那一页）；插件设置面板里新增一条「自定义网关需要先批准主机」提示条，带两个直达按钮。`apiTimeoutMs` 现在也真的用作 `req.timeout_ms`。鉴权头：OpenAI 或 `authMode = bearer` 用 `Authorization: Bearer {{secret:…}}`，否则 `x-api-key: {{secret:…}}`；自定义网关默认 Bearer，与 Claude Code 的 `ANTHROPIC_AUTH_TOKEN` 行为一致。
 
 消息协议新增：页面 → 插件 `get-settings` / `save-settings` / `import-settings` / `export-settings` / `test-provider` / `store-secret`；插件 → 页面 `settings` / `settings-saved` / `clipboard-json` / `status`。
 
@@ -103,7 +103,7 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 - **启用中供应商默认走 API 后端**：`auto` 模式下 `decide_backend(has_active_provider, requested, ide_backend)` 让有启用中供应商的会话走 `route_api`——之前「面板里配好了供应商，发消息却什么也没发生」，是因为页面默认 `backend = agent` 把消息送去了 `start_agent_task`。显式选择 `原生 Agent 任务` 时即使有供应商也走原生路线（集成测试 `native_agent_mode_is_honoured_even_with_a_provider_enabled` 锁定）。`active_provider()` 同时要求该供应商的 `enabled` 不为 `false`，避免停用的供应商仍被当成当前供应商。
 - **长耗时调用放进宿主任务预算**：插件单次调用只有 5 s，超时宿主直接杀实例重启（IDE 日志里就是 `crashed (1), restarting in 1s: timed out after 5s`）。`route_api` / `route_agent` / `store-secret` 都用 `host::begin_task(title, cancellable)` 开任务，把预算拉到 60 s；流式循环每 2 s 醒来检查 `task.is_cancelled()` 并 `task.report(chunks, None, …)` 续期，所有出口 `drop(task)`。`events.next(2_000)` 返回 `None` 时用 `events.is_done()` 区分「body 结束」与「这次没读到」，累计空读超过 `apiTimeoutMs` 就报超时错误，不再无限转圈。
 - **网关错误原样呈现**：非 2xx 先 `read_error_body` 读出 body（最多 8 次 × 16 KiB）再转中文——`api_failure_text(status, model, detail)` 含 HTTP 状态、模型名和网关原始原因；`no available channel` / `model_not_found` 会追加「该模型在当前网关令牌的分组下没有可用通道，请把主模型换成网关支持的模型（例如 deepseek-v4-flash）」，401/403 追加令牌被拒的提示。HTTP 200 但 `content-type` 不是 `text/event-stream` 报「未返回流式响应」+ body 摘要；流内 `{"type":"error",…}` 事件单独报错并停止。
-- **前端看门狗**：`app.js` 里 30 s 没收到任何 `delta` / `status` 就调 `showStreamError` 显示红色错误气泡并结束「正在生成…」，任何 `status` / `delta` 都会重置计时；插件侧 `error` 也统一走 `showStreamError`（带 `capability` 时保留「去授权」按钮）。
+- **前端看门狗**：`app.js` 里 30 s 没收到任何 `delta` / `status` 就调 `showStreamError` 显示红色错误气泡并结束「正在生成…」，任何 `status` / `delta` 都会重置计时；插件侧 `error` 也统一走 `showStreamError`（带 `capability` 时保留「去授权」按钮；带 `page` 时追加「打开通用设置」按钮，`open-settings` 按页直达）。
 
 ### B. IDE 原生设置页（保留）
 
@@ -111,7 +111,7 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 
 | 页 | schema | 内容 |
 | --- | --- | --- |
-| `general` | `settings/general.json` | `backend`（segmented）、`provider`（select）、`model`、Streaming、`maxContextFiles`（slider）、`apiBaseUrl` 与 `apiTimeoutMs` / `cliProgram`（`when` 联动） |
+| `general` | `settings/general.json` | `backend`（segmented）、`provider`（select）、`model`、Streaming、`maxContextFiles`（slider）、`apiTimeoutMs` 与 `apiBaseUrl`（始终显示，主机授权入口）、`cliProgram`（`when backend = cli`） |
 | `providers` | `settings/providers.json` | 供应商表格（`kind` / `baseUrl` / `model` / `enabled` / `useLocalSettings`）、`useCliLogin` |
 | `models` | `settings/models.json` | 自定义模型表格（模型 ID、上下文窗口、默认项） |
 
@@ -137,7 +137,7 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | `insert-file` | `{path}` | 校验可读后回 `context` 芯片 |
 | `ask-selection` | — | 读编辑器选区，回 `prompt` |
 | `apply-edit` | `{edits:[...]}` | `editor.write` 应用改动 |
-| `open-settings` / `open-permissions` | — | 宿主设置 / 权限页 |
+| `open-settings` / `open-permissions` | `{page?}` / — | 宿主设置（`general`/`providers`/`models`，缺省 `general`）/ 权限页（含待批准主机） |
 | `get-settings` | — | 回 `settings`：读取 `aa-gui/settings/v1` 并白名单化 |
 | `save-settings` | `{settings}` | 校验后写插件 storage，回 `settings-saved` |
 | `import-settings` / `export-settings` | — | 剪贴板读（回 `clipboard-json` 交页面识别 Claude / AA GUI 格式）/ 写配置 JSON（需 `clipboard` / `clipboard.read`） |
@@ -167,14 +167,14 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 已验证：
 
 - `plugin.toml`、`settings/*.json`、`locales/zh-CN.json` 格式合法，`web/app.js` 通过 `node --check`；网页 GUI 与流式消息链路用无头浏览器截图确认。
-- Rust API 签名对照 SDK 源码与 WIT 逐条核对；`cargo test` **13 passed, 0 failed**（含 `sanitize_settings` / `active_provider` 白名单与停用供应商不算当前供应商、Claude 配置的 `modelMap` / `authMode` / `baseUrl` 透传与「令牌不进 storage」、`join_base` 拼接，以及 `decide_backend` 的 auto/显式模式、`api_error_detail` / `api_failure_text`、`looks_like_event_stream`、`thinking_delta` 不混入正文、快照 `mode` 字段若干组新单测）。
+- Rust API 签名对照 SDK 源码与 WIT 逐条核对；`cargo test` **14 passed, 0 failed**（含 `sanitize_settings` / `active_provider` 白名单与停用供应商不算当前供应商、Claude 配置的 `modelMap` / `authMode` / `baseUrl` 透传与「令牌不进 storage」、`join_base` 拼接，以及 `decide_backend` 的 auto/显式模式、`open-settings` 页面白名单、`api_error_detail` / `api_failure_text`、`looks_like_event_stream`、`thinking_delta` 不混入正文、快照 `mode` 字段若干组新单测）。
 - 发送链路集成测试 `tests/send_flow.rs`（**7 passed**）：用 SDK `MockHost` 驱动真实 `Views::handle("chat", ViewEvent::Message("send"))`，断言请求打到 `{baseUrl}/v1/messages` 且带 `Authorization: Bearer …`、`stream:true`；SSE 里 `thinking_delta` 被忽略、两段 `text_delta` 拼成回复、有 `done` 无 `error`、`mock.tasks()` 开了且已结束、`mock.agent_tasks()` 为空；另覆盖 503 `model_not_found`（错误含 HTTP 状态、网关原因与 `deepseek-v4-flash` 建议，无 `done`）、200 非 SSE、流内 `error` 事件、缺密钥时零请求、显式「原生 Agent 任务」模式即使有供应商也走 `start_agent_task` 且零 API 请求、`send` 带 `model` 覆盖单次请求与 `set-active-model` 写回供应商。
 - Claude 配置 JSON 导入：`_dev/check-claude-json.js` 用 Node 断言 `parseClaudeConfig` / `claudeConfigOf`（用户给的 env 样例映射出 1 个供应商 + 3 条去重模型 + 5 组 modelMap，令牌只出现在返回值里、生成的 JSON 只含 `{{secret:anthropic-key}}` 占位符）；无头 Chrome 跑通「导入弹窗粘贴 → 新增供应商并设为当前 → 模型页多出默认模型 → 编辑弹窗的配置 JSON 框不含明文令牌 → 从 JSON 应用第二份配置」全链路，截图确认弹窗布局。
 - 设置面板用无头 Chrome 点通：打开/关闭面板、tab 切换、添加供应商（5→6 张卡片）、启用、模型页、添加模型（2→3 张）、返回；亮/暗主题截图确认布局与 `--openidea-*` 变量一致。
-- `openidea-plugin build` 通过：`dist/plugin.wasm` 398.0 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，12 个能力按风险分级列出（零 High），**零 warning**（多页 schema、`presentation` / `when`、`net:setting:` / `net.http:setting:`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
+- `openidea-plugin build` 通过：`dist/plugin.wasm` 398.9 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，12 个能力按风险分级列出（零 High），**零 warning**（多页 schema、`presentation` / `when`、`net:setting:` / `net.http:setting:`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
 - 清单显示名 **AA GUI**（All Agent GUI），`check` 输出 `chenzhixiang116-collab.aa-gui 0.1.0 — AA GUI`；publisher 定为 `chenzhixiang116-collab`，`id` 已随之改为 `chenzhixiang116-collab.aa-gui`，`homepage` 指向公开仓库。
-- 签名打包 `pack --key ... --publisher chenzhixiang116-collab` 产出 `chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang116-collab）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。当前开发签名包 `_dev/aa-gui-claude-json-dev.oiplugin` 172.4 KiB，已含设置面板与 Claude JSON 导入；修复发送链路的开发包是 `_dev/aa-gui-send-fix-dev.oiplugin` 185.8 KiB，加入左下角模式/模型选择器后的最新开发包是 `_dev/aa-gui-pickers-dev.oiplugin` 192.8 KiB（均未签名，`check` ok）。
-- 发送修复的前端行为用 `_dev/check-send-ux.js`（Node + 假时钟 + DOM stub，直接跑真实 `settings.js` + `app.js`）验证：启用供应商后顶栏显示 `API · deepseek-v4-flash`、`send` 的 `backend` 为 `auto`（插件据此走 API）并带 `model`；30 s 无响应会弹出「等待超时」错误并恢复发送按钮；正常流、`delta` 重置看门狗、插件侧 `error` 呈现三类路径均通过。
+- 签名打包 `pack --key ... --publisher chenzhixiang116-collab` 产出 `chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang116-collab）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。当前开发签名包 `_dev/aa-gui-claude-json-dev.oiplugin` 172.4 KiB，已含设置面板与 Claude JSON 导入；修复发送链路的开发包是 `_dev/aa-gui-send-fix-dev.oiplugin` 185.8 KiB，加入左下角模式/模型选择器后的开发包是 `_dev/aa-gui-pickers-dev.oiplugin` 192.8 KiB；包含「API Base URL 始终可见 + 打开 General 直达 + 主机授权提示条」修复的最新开发包是 `_dev/aa-gui-host-auth-dev.oiplugin` 196.1 KiB（均未签名，`check` ok）。
+- 发送修复的前端行为用 `_dev/check-send-ux.js`（Node + 假时钟 + DOM stub，直接跑真实 `settings.js` + `app.js`）验证：启用供应商后顶栏显示 `API · deepseek-v4-flash`、`send` 的 `backend` 为 `auto`（插件据此走 API）并带 `model`；30 s 无响应会弹出「等待超时」错误并恢复发送按钮；正常流、`delta` 重置看门狗、插件侧 `error` 呈现、`capability + page:"general"` 的未授权错误气泡给出「打开通用设置」（发 `{op:'open-settings', page:'general'}`）与「打开权限页」、普通 `capability` 错误仍只有单个「去授权」按钮，均通过。
 - 模式/模型选择器用 `_dev/check-pickers.js`（Node + DOM stub + 假桥接）验证：默认 `对话模式 | deepseek-v4-flash`、模型菜单列出主模型 + 去重后的映射 + 管理入口、选中后发 `set-active-model` 并即时更新顶栏与胶囊、模式菜单两项且当前项打勾、切到「原生 Agent 任务」后 `send.backend="agent"` 且不带 `model`、切回 `对话模式` 后 `send.backend="api"` 且带所选的 `model`、Escape 关闭菜单、旧快照恢复为 auto、无启用供应商时拒绝选 `对话模式` 并显示提示。用无头 Chrome 截图确认了 560 px 下的两个弹出菜单，以及 300 / 360 px 窄面板下的胶囊行布局（窄屏 选区/Diff 收成图标、模式只留图标、模型名保留完整）。网关协议方面，用真实令牌只读探测过用户配置的网关：`GET /v1/models` 只返回 `deepseek-flash`、`deepseek-v4-flash`，`deepseek-v4-pro` 返回 503 `model_not_found`；`/v1/messages` + `Authorization: Bearer` 在 `deepseek-v4-flash` 上返回标准 Anthropic SSE（先 `thinking_delta` 后 `text_delta`）。
 - 本机 IDE 为 **OpenIDEA 0.1.60**（`D:\dev\OpenIDEA\openidea.exe`），与 CLI / SDK tag 一致；`openidea-plugin link` 已写入 `%APPDATA%\ai.l0ng.openidea\plugins\links.json`，`links` 可查。
 
@@ -199,7 +199,7 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | `agents` | 路线 A：把一条聊天消息派生为 IDE 原生 Agent 任务，复用权限审批、Diff 与 worktree | 把提示词复制到剪贴板并给出「去授权」提示，不崩溃 |
 | `net:api.anthropic.com` | 路线 B：直连 Anthropic Messages API 拿流式回复 | 走路线 A 或提示切换后端 |
 | `net:api.openai.com` | 路线 B：直连 OpenAI Chat Completions API 拿流式回复 | 同上 |
-| `net:setting:apiBaseUrl` | 路线 B：调用用户在 IDE 原生设置 `API Base URL` 里填写并批准的网关主机（HTTPS，API 1.18 的设置派生授权；未批准或未填一律拒绝） | 报错并提示到 设置 › 插件 › AA GUI › General 填地址并批准 |
+| `net:setting:apiBaseUrl` | 路线 B：调用用户在 IDE 原生设置 `API Base URL` 里填写并批准的网关主机（HTTPS，API 1.18 的设置派生授权；未批准或未填一律拒绝） | 报错并提示到 设置 › 插件 › AA GUI › General 填地址并批准，气泡上给「打开通用设置」「打开权限页」按钮 |
 | `net.http:setting:apiBaseUrl` | 同上，用于用户明确填写的明文 HTTP 网关（如内网 `http://192.168.x.x:端口`）；仅在该设置值经用户确认后生效 | 同上 |
 | `secrets` | API Key 存进系统钥匙串（含从 Claude `settings.json` 导入的 `ANTHROPIC_AUTH_TOKEN`，经 `host::secret_set` 写入）；请求头用 `{{secret:name}}` 占位符由宿主注入，**插件自身从不读回密钥** | 报错提示先配置密钥 |
 | `clipboard` | 「导出供应商配置」把 JSON 复制到剪贴板；`agents` 被拒时兜底复制提示词 | 导出动作提示授权 |

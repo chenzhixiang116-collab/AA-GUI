@@ -271,6 +271,22 @@ fn setting_or(key: &str, default: &str) -> String {
     host::setting_string(key).unwrap_or_else(|| default.to_string())
 }
 
+/// Page id the "open-settings" op lands on. Only pages declared in
+/// `[[contributes.settings.pages]]` are accepted; anything else (or no page at
+/// all) falls back to `general`, where the API Base URL / host-approval field
+/// lives. Before this existed the op always opened `providers`, which is why
+/// the "未获授权 … 请到 General 的 API Base URL" hint pointed at a page the
+/// user was never taken to, while the field itself was hidden behind
+/// `when = backend: api` (the native Backend defaults to `agent`).
+fn settings_page(m: &Value) -> &'static str {
+    match m["page"].as_str().unwrap_or("").trim() {
+        "providers" => "providers",
+        "models" => "models",
+        "general" => "general",
+        _ => "general",
+    }
+}
+
 fn field_str(v: &Value, key: &str, max: usize) -> String {
     v[key].as_str().unwrap_or("").chars().take(max).collect()
 }
@@ -694,8 +710,9 @@ impl Main {
                 let _ = push(view, json!({
                     "op": "error",
                     "capability": capability(&err),
+                    "page": "general",
                     "message": format!(
-                        "自定义请求地址 {url} 未获授权（{}）。请在 设置 › 插件 › AA GUI › General 的 API Base URL 中填写同一地址并批准主机授权；授权后该主机的所有端口都可用。",
+                        "自定义请求地址 {url} 未获授权（{}）。该主机尚未在 IDE 里获得批准：请点下方「打开通用设置」，在 设置 › 插件 › AA GUI › 通用（General）的「API Base URL（自定义网关）」填入同一地址并保存/应用，在弹出的对话框里点「允许」；也可以在 设置 › 插件 › AA GUI 的权限列表里对显示为「待批准」的主机点「允许」。授权后该主机的所有端口都可用。",
                         error_text(&err)
                     )
                 }));
@@ -1142,7 +1159,7 @@ impl Views for Main {
                 }
             }
             Some("open-settings") => {
-                let _ = host::open_settings(Some("providers"));
+                let _ = host::open_settings(Some(settings_page(&m)));
             }
             Some("open-permissions") => {
                 let _ = host::open_permissions();
@@ -1303,6 +1320,18 @@ mod tests {
         assert_eq!(junk["mode"], "auto");
         let legacy = sanitize_snapshot(&json!({ "version": 1, "backend": "agent" })).unwrap();
         assert_eq!(legacy["mode"], "auto");
+    }
+
+    #[test]
+    fn open_settings_lands_on_general_by_default_and_only_known_pages() {
+        // No page (or junk) => General, where API Base URL / host approval lives.
+        assert_eq!(settings_page(&json!({ "op": "open-settings" })), "general");
+        assert_eq!(settings_page(&json!({ "op": "open-settings", "page": "../secrets" })), "general");
+        assert_eq!(settings_page(&json!({ "op": "open-settings", "page": 7 })), "general");
+        // Declared pages are honoured, trimmed.
+        assert_eq!(settings_page(&json!({ "op": "open-settings", "page": "providers" })), "providers");
+        assert_eq!(settings_page(&json!({ "op": "open-settings", "page": " models " })), "models");
+        assert_eq!(settings_page(&json!({ "op": "open-settings", "page": "general" })), "general");
     }
 
     #[test]

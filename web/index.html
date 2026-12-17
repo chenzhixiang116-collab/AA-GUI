@@ -175,6 +175,16 @@
         </div>
       </div>
 
+      <div class="auth-tip" id="auth-tip">
+        <div class="auth-tip-text">
+          <b>自定义网关需要先批准主机</b>：供应商填的是 <code>http://192.168.x.x:端口</code> 这类地址时，要在 IDE 的 <b>设置 › 插件 › AA GUI › 通用（General）</b> 里，把同一地址填进「API Base URL（自定义网关）」并保存，弹窗点「允许」。没批准前发消息会提示未获授权。
+        </div>
+        <div class="auth-tip-actions">
+          <button class="outline-btn" id="btn-auth-tip-general" type="button">打开通用设置</button>
+          <button class="outline-btn" id="btn-auth-tip-perms" type="button">权限页 / 待批准主机</button>
+        </div>
+      </div>
+
       <div class="provider-list" id="provider-list"></div>
       <div class="provider-empty" id="provider-empty" hidden>该分类下还没有供应商，点「添加」新建一个。</div>
       <div class="settings-status" id="settings-status" hidden></div>

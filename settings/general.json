@@ -56,16 +56,14 @@
       "minimum": 5000,
       "maximum": 120000,
       "step": 5000,
-      "default": 30000,
-      "when": { "key": "backend", "equals": "api" }
+      "default": 30000
     },
     "apiBaseUrl": {
       "type": "string",
       "title": "API Base URL (custom gateway)",
-      "description": "Optional. Approve this host here to let the API backend call it; a provider's own Base URL must use the same host. Leave empty for the official Anthropic / OpenAI endpoints.",
+      "description": "Custom gateway address (must use the same host as the provider's Base URL, e.g. http://192.168.11.150:8989). Always shown: AA GUI's own provider panel can route to the API even while Backend stays Native Agent. Type the address, then Apply/Save this page and approve the host in the dialog that appears - or approve the pending host in Settings > Plugins > AA GUI. Leave empty for the official Anthropic / OpenAI endpoints.",
       "group": "Engine",
-      "default": "",
-      "when": { "key": "backend", "equals": "api" }
+      "default": ""
     },
     "cliProgram": {
       "type": "string",

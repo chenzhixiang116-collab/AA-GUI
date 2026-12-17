@@ -57,7 +57,7 @@
   "Store the API key in the OS keychain; the plugin never reads it back.": "把 API Key 存入系统钥匙串，插件自身不会读回它。",
   "Copy a prompt when the Agent capability was refused.": "Agent 能力被拒绝时，把提示词复制到剪贴板。",
   "Apply AI-suggested edits into the focused editor.": "把 AI 建议的改动应用到当前编辑器。",
-  "Optional. Approve this host here to let the API backend call it; a provider's own Base URL must use the same host. Leave empty for the official Anthropic / OpenAI endpoints.": "可选。在设置中应用此地址并批准后，API 后端可访问该主机；供应商自己的 Base URL 必须使用同一主机。留空则使用 Anthropic / OpenAI 官方端点。",
+  "Custom gateway address (must use the same host as the provider's Base URL, e.g. http://192.168.11.150:8989). Always shown: AA GUI's own provider panel can route to the API even while Backend stays Native Agent. Type the address, then Apply/Save this page and approve the host in the dialog that appears - or approve the pending host in Settings > Plugins > AA GUI. Leave empty for the official Anthropic / OpenAI endpoints.": "自定义网关地址，必须与供应商自己的 Base URL 使用同一主机（例如 http://192.168.11.150:8989）。此字段始终显示：即使「后端」仍是「原生 Agent」，AA GUI 自己的供应商面板也可以走 API。填入地址后，在本页应用/保存，并在弹出的对话框里点「允许」；也可以到 设置 › 插件 › AA GUI 的权限列表里对「待批准」的主机点「允许」。留空则使用 Anthropic / OpenAI 官方端点。",
   "API Base URL (custom gateway)": "API Base URL（自定义网关）",
   "Call the API gateway host the user approved in the API Base URL setting over HTTPS.": "通过 HTTPS 调用用户在 API Base URL 设置中批准过的网关主机。",
   "Call the API gateway host the user approved in the API Base URL setting over plain HTTP.": "通过明文 HTTP 调用用户在 API Base URL 设置中批准过的网关主机。",

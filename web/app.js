@@ -290,16 +290,7 @@
     state.messages.forEach(function (m) {
       var el = makeMessage(m.role, m.text, { label: m.label, error: m.error });
       setBubbleHtml(el, m.text, false);
-      if (m.error && m.capability) {
-        var actions = document.createElement('div');
-        actions.className = 'error-actions';
-        var btn = document.createElement('button');
-        btn.className = 'link-btn';
-        btn.textContent = '去授权';
-        btn.onclick = function () { post({ op: 'open-permissions' }); };
-        actions.appendChild(btn);
-        el.appendChild(actions);
-      }
+      if (m.error && (m.capability || m.page)) appendErrorActions(el, m.capability, m.page);
       if (m.chips && m.chips.length) {
         var chips = document.createElement('div');
         m.chips.forEach(function (c) {
@@ -347,22 +338,38 @@
     else { clearWatchdog(); status(''); }
   }
 
+  /** Action buttons under an error bubble. A `net:setting:` denial carries
+   * page:"general" so the user gets a one-click "打开通用设置" that lands on
+   * the IDE's AA GUI › General page, where the API Base URL field now always
+   * shows (it used to be hidden unless the native Backend was API). */
+  function appendErrorActions(el, capability, page) {
+    if (!capability && !page) return;
+    var actions = document.createElement('div');
+    actions.className = 'error-actions';
+    if (page) {
+      var openBtn = document.createElement('button');
+      openBtn.className = 'link-btn';
+      openBtn.textContent = '打开通用设置';
+      openBtn.onclick = function () { post({ op: 'open-settings', page: page }); };
+      actions.appendChild(openBtn);
+    }
+    if (capability) {
+      var btn = document.createElement('button');
+      btn.className = 'link-btn';
+      btn.textContent = page ? '打开权限页' : '去授权';
+      btn.onclick = function () { post({ op: 'open-permissions' }); };
+      actions.appendChild(btn);
+    }
+    el.appendChild(actions);
+  }
+
   /** End the current turn with a visible, persisted-as-error bubble. */
-  function showStreamError(msg, capability) {
+  function showStreamError(msg, capability, page) {
     if (currentBubble) { currentBubble.remove(); currentBubble = null; }
     currentText = '';
     var el = makeMessage('assistant', '', { error: true });
     el.innerHTML = '<div class="error-head">' + escapeHtml(msg) + '</div>';
-    if (capability) {
-      var actions = document.createElement('div');
-      actions.className = 'error-actions';
-      var btn = document.createElement('button');
-      btn.className = 'link-btn';
-      btn.textContent = '去授权';
-      btn.onclick = function () { post({ op: 'open-permissions' }); };
-      actions.appendChild(btn);
-      el.appendChild(actions);
-    }
+    appendErrorActions(el, capability, page);
     showEmpty(false);
     setStreaming(false);
     status(msg, 'error');
@@ -636,7 +643,7 @@
         setStreaming(false);
         break;
       case 'error':
-        showStreamError(String(m.message || '请求失败'), m.capability);
+        showStreamError(String(m.message || '请求失败'), m.capability, m.page);
         break;
       case 'restore':
         if (m.state && m.state.version === 1) {
