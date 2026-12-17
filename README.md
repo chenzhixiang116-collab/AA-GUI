@@ -46,8 +46,8 @@ cargo test                    # 4 passed，SDK 自带模拟宿主，不启动 ID
 openidea-plugin build         # cargo build --release --target wasm32-wasip2 → dist/plugin.wasm，然后自动 check
 openidea-plugin check         # 按安装规则校验清单、贡献点、SVG 与组件
 openidea-plugin pack          # 未签名包，本地调试用
-openidea-plugin pack . --key <publisher>.key --publisher chenzhixiang666   # 签名包，私钥放仓库外
-openidea-plugin check ../chenzhixiang666.aa-gui-0.1.0.oiplugin   # 解包后按安装流程再校验一次
+openidea-plugin pack . --key <publisher>.key --publisher chenzhixiang116-collab   # 签名包，私钥放仓库外
+openidea-plugin check ../chenzhixiang116-collab.aa-gui-0.1.0.oiplugin   # 解包后按安装流程再校验一次
 openidea-plugin link          # 链接到 IDE 插件目录，免安装调试
 openidea-plugin links         # 查看当前链接
 openidea-plugin unlink        # 撤销链接
@@ -117,11 +117,11 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 - `plugin.toml`、`settings/*.json`、`locales/zh-CN.json` 格式合法，`web/app.js` 通过 `node --check`；网页 GUI 与流式消息链路用无头浏览器截图确认。
 - Rust API 签名对照 SDK 源码与 WIT 逐条核对；`cargo test` **4 passed, 0 failed**（新增设置动作后重跑仍通过）。
 - `openidea-plugin build` 通过：`dist/plugin.wasm` 333.2 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，11 个能力按风险分级列出，**零 warning**（多页 schema、`presentation` / `when`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
-- 清单显示名 **AA GUI**（All Agent GUI），`check` 输出 `chenzhixiang666.aa-gui 0.1.0 — AA GUI`；publisher 定为 `chenzhixiang666`，`id` 已随之改为 `chenzhixiang666.aa-gui`，`homepage` 指向公开仓库。
-- 签名打包 `pack --key ... --publisher chenzhixiang666` 产出 `chenzhixiang666.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang666）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。
+- 清单显示名 **AA GUI**（All Agent GUI），`check` 输出 `chenzhixiang116-collab.aa-gui 0.1.0 — AA GUI`；publisher 定为 `chenzhixiang116-collab`，`id` 已随之改为 `chenzhixiang116-collab.aa-gui`，`homepage` 指向公开仓库。
+- 签名打包 `pack --key ... --publisher chenzhixiang116-collab` 产出 `chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang116-collab）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。
 - 本机 IDE 为 **OpenIDEA 0.1.60**（`D:\dev\OpenIDEA\openidea.exe`），与 CLI / SDK tag 一致；`openidea-plugin link` 已写入 `%APPDATA%\ai.l0ng.openidea\plugins\links.json`，`links` 可查。
 
-未验证：修复后的侧边栏图标与三页设置在**真实 IDE 里**的显示（需在 **设置 › 插件** 里 _Reload_ 后目视确认）、能力授权对话框的实际交互、消息桥接端到端联通；`.oiplugin` 为未签名包，市场分发的签名、公开仓库与 registry PR 均未完成（见「上架」一节）。
+未验证：修复后的侧边栏图标与三页设置在**真实 IDE 里**的显示（需在 **设置 › 插件** 里 _Reload_ 后目视确认）、能力授权对话框的实际交互、消息桥接端到端联通；签名包在**商店里的安装链路**尚未实机验证。市场分发所需的签名包、公开仓库已就绪，Release 附件与 registry PR 仍待办（见「上架」一节）。
 
 ## 能力与权限说明
 
@@ -172,9 +172,9 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | 项 | 状态 |
 | --- | --- |
 | 可构建、可 `check` 通过、可打包 | ✅ 已就绪 |
-| `id` 前缀与 publisher | ✅ publisher `chenzhixiang666`，id `chenzhixiang666.aa-gui`，符合 registry 的 `<publisher>.<name>` 规则 |
-| Ed25519 密钥 + 签名包 | ✅ 已生成签名包（149.9 KiB，**signed by chenzhixiang666**）；私钥存于仓库外 `../_private/`，`.gitignore` 已排除 `*.key` |
-| 公开开源仓库 + 开源许可证文件 | ✅ [chenzhixiang666/AA-GUI](https://github.com/chenzhixiang666/AA-GUI)（public），`LICENSE` 为 MIT，manifest 已写 `license` 与 `homepage` |
+| `id` 前缀与 publisher | ✅ publisher `chenzhixiang116-collab`，id `chenzhixiang116-collab.aa-gui`，符合 registry 的 `<publisher>.<name>` 规则 |
+| Ed25519 密钥 + 签名包 | ✅ 已生成签名包（150.1 KiB，**signed by chenzhixiang116-collab**）；私钥存于仓库外 `../_private/`，`.gitignore` 已排除 `*.key` |
+| 公开开源仓库 + 开源许可证文件 | ✅ [chenzhixiang116-collab/AA-GUI](https://github.com/chenzhixiang116-collab/AA-GUI)（public），`LICENSE` 为 MIT，manifest 已写 `license` 与 `homepage` |
 | README 逐条说明高风险能力用途 | ✅ 已补「能力与权限说明」章节，逐条列出 11 个能力的用途与拒绝后的降级 |
 | 自己的 GitHub Release 附件 + SHA-256 | ⚠️ SHA-256 已算好（见下），待建 Release 并上传 `.oiplugin` |
 | `publishers/<publisher>.toml` 与 `plugins/<id>.toml` PR | ❌ 待提交到 `l0ng-ai/openidea-plugins` |
@@ -183,9 +183,9 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 **发布产物**（供 registry PR 使用，私钥不入库）：
 
 - 公钥（`keygen` 输出）：`7HTSANvX9ULWiK84A2GW1Dy5h1gepY7GjUG+6FH1LT8=`
-- 包：`chenzhixiang666.aa-gui-0.1.0.oiplugin`（149.9 KiB）
-- SHA-256：`4c45e96172aab707ff660d694b57826f96b6234824a413cc04a8fab810d9f80a`
-- 建议 Release 标签 `v0.1.0`，附件 URL：`https://github.com/chenzhixiang666/AA-GUI/releases/download/v0.1.0/chenzhixiang666.aa-gui-0.1.0.oiplugin`
+- 包：`chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（150.1 KiB）
+- SHA-256：`70317564d7a57496df889d687191c7dab97b4c90150c68ae2d70878fe2fc03d2`
+- 建议 Release 标签 `v0.1.0`，附件 URL：`https://github.com/chenzhixiang116-collab/AA-GUI/releases/download/v0.1.0/chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`
 
 维护规则：新 release 出来后若 `check` 失败会在 registry 开 issue，30 天内没有修好的版本就被下架；换密钥要用 `endorse` 让旧密钥给新密钥背书，否则用户更新时会看到「签名者变更」确认。
 
