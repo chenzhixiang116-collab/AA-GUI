@@ -11,8 +11,8 @@
 
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Error, HttpRequest, Invocation, NewTask, NotificationLevel, Plugin, Position, Range,
-    TextEdit, host, register_plugin,
+    Context, Error, HttpRequest, Invocation, LogLevel, NewTask, NotificationLevel, Plugin,
+    Position, Range, TextEdit, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -173,6 +173,84 @@ fn extract_delta(provider: &str, event: &Value) -> String {
         }
         event["delta"]["text"].as_str().unwrap_or("").to_string()
     }
+}
+
+/// Decide which backend a `send` actually uses. A provider enabled in the
+/// AA GUI settings panel *is* an API endpoint (Base URL / model / key), so it
+/// wins over the page's default "agent": sending with it must call the API,
+/// not open a native Agent task (which needs an Agent provider configured in
+/// the IDE and ignores the panel entirely). CLI stays unimplemented.
+fn decide_backend(has_active_provider: bool, requested: &str, ide_backend: &str) -> &'static str {
+    if requested == "cli" {
+        return "cli";
+    }
+    if has_active_provider || requested == "api" || ide_backend == "api" {
+        "api"
+    } else {
+        "agent"
+    }
+}
+
+/// Pull a human-readable message out of an API error body: Anthropic / OpenAI
+/// / one-api gateways all use `{ "error": { "message": ... } }`; anything else
+/// is passed through as trimmed text. Never longer than 400 chars.
+fn api_error_detail(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        for ptr in ["/error/message", "/message", "/error/msg", "/msg"] {
+            if let Some(s) = v.pointer(ptr).and_then(Value::as_str) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return s.chars().take(400).collect();
+                }
+            }
+        }
+    }
+    trimmed.chars().take(400).collect()
+}
+
+/// Turn an HTTP error or a gateway's plain-JSON reply into an actionable
+/// message: what was called, the status, the gateway's reason, and what to do
+/// about the two failures seen most often (unknown model, bad token).
+fn api_failure_text(status: u16, model: &str, detail: &str) -> String {
+    let mut out = format!("模型接口返回 HTTP {status}（模型 {model}）：{detail}");
+    let lower = detail.to_lowercase();
+    if lower.contains("no available channel") || lower.contains("model_not_found") {
+        out.push_str("。该模型在当前网关令牌的分组下没有可用通道：请在 AA GUI 设置里把主模型换成网关支持的模型（例如 deepseek-v4-flash），或让网关管理员为这个分组开通该模型。");
+    } else if status == 401 || status == 403 {
+        out.push_str("。令牌被拒绝：请重新粘贴 Claude 配置导入，把有效的令牌写入系统钥匙串。");
+    }
+    out
+}
+
+/// Whether the response headers announce an SSE stream. A missing
+/// content-type is tolerated (some gateways omit it); a different one means
+/// the gateway answered with plain JSON, usually an error.
+fn looks_like_event_stream(headers: &[(String, String)]) -> bool {
+    match headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        Some((_, v)) => v.to_ascii_lowercase().contains("text/event-stream"),
+        None => true,
+    }
+}
+
+/// Drain up to 16 KiB of an error / non-stream body and extract its message.
+fn read_error_body(res: &host::ResponseStream) -> String {
+    const LIMIT: usize = 16 * 1024;
+    let mut buf: Vec<u8> = Vec::new();
+    for _ in 0..8 {
+        match res.read(16 * 1024, 2_000) {
+            Ok(chunk) => {
+                let room = LIMIT.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk.bytes[..chunk.bytes.len().min(room)]);
+                if chunk.done || buf.len() >= LIMIT {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    api_error_detail(&buf)
 }
 
 fn setting_or(key: &str, default: &str) -> String {
@@ -433,12 +511,23 @@ impl Main {
     /// Route A: derive a native Agent task. The host opens it unsent in the
     /// Agents window with the prompt prefilled; permissions, worktrees and
     /// Diff are entirely the IDE's.
+    ///
+    /// `start_agent_task` blocks until the host has created the task, which
+    /// can take longer than the 5 s plugin-call budget (the host then kills
+    /// and restarts the instance, and the page never hears back). An open task
+    /// lifts the budget to 60 s.
     fn route_agent(&self, view: &str, provider: &str, prompt: &str) -> Result<(), Error> {
-        match host::start_agent_task(&NewTask {
+        let _ = host::log(LogLevel::Info, &format!("route_agent: provider={provider}"));
+        let task = host::begin_task("AA GUI: 创建 Agent 任务", true);
+        task.report(0, None, Some("正在创建原生 Agent 任务…"));
+        let _ = push(view, json!({ "op": "status", "text": "正在创建原生 Agent 任务…" }));
+        let created = host::start_agent_task(&NewTask {
             provider: provider.into(),
             prompt: prompt.into(),
             fork: None,
-        }) {
+        });
+        drop(task);
+        match created {
             Ok(task_id) => {
                 host::notify(
                     NotificationLevel::Info,
@@ -463,6 +552,11 @@ impl Main {
     /// Route B: HTTPS API with SSE streaming (fetch_stream, API 1.19).
     /// The key never reaches this process: {{secret:...}} is expanded by the
     /// host on the way out.
+    ///
+    /// Everything here happens inside a host task: the 5 s plugin-call budget
+    /// would otherwise kill the instance on any reply slower than 5 s. Each
+    /// `report` / `is_cancelled` renews the 60 s task budget, so a stream that
+    /// keeps producing tokens (or is still being polled) is never cut off.
     fn route_api(&mut self, view: &str, provider: &str, prompt: &str) -> Result<(), Error> {
         // A provider enabled in the custom settings panel wins over the
         // IDE-owned setting for model, base URL and secret name.
@@ -489,7 +583,7 @@ impl Main {
             });
         // A custom gateway base URL: the active provider's Base URL first, then
         // the API Base URL setting. net:setting:apiBaseUrl /
-        // net.http:setting:apiBaseUrl only grant the host the user approved in
+        // net:http:setting:apiBaseUrl only grant the host the user approved in
         // Settings; anything else comes back as Denied and is reported below.
         let custom_base = active
             .as_ref()
@@ -547,19 +641,27 @@ impl Main {
             report_error(view, &Error::Denied("secrets".into()));
             return Ok(());
         }
+        let api_timeout = host::setting_number("apiTimeoutMs")
+            .unwrap_or(30_000.0)
+            .clamp(5_000.0, 120_000.0) as u64;
+        let _ = host::log(
+            LogLevel::Info,
+            &format!("route_api: provider={provider} model={model} url={url} secret={secret}"),
+        );
         let mut req = HttpRequest::post(&url, serde_json::to_vec(&body).unwrap_or_default());
         req.headers = vec![
             ("content-type".into(), "application/json".into()),
             (header_name.into(), header_value),
             ("anthropic-version".into(), "2023-06-01".into()),
         ];
-        req.timeout_ms = Some(
-            host::setting_number("apiTimeoutMs")
-                .unwrap_or(30_000.0) as u32
-        );
-        let mut events = match host::fetch_stream(&req) {
-            Ok(res) => res.events(),
+        req.timeout_ms = Some(api_timeout.min(u32::MAX as u64) as u32);
+
+        let task = host::begin_task("AA GUI: 生成回复", true);
+        task.report(0, None, Some(&format!("正在请求 {model}…")));
+        let res = match host::fetch_stream(&req) {
+            Ok(res) => res,
             Err(err) if capability(&err).is_some() && custom_base.is_some() => {
+                drop(task);
                 let _ = push(view, json!({
                     "op": "error",
                     "capability": capability(&err),
@@ -570,26 +672,99 @@ impl Main {
                 }));
                 return Ok(());
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                drop(task);
+                return Err(err);
+            }
         };
+        let status = res.status();
+        if !(200..300).contains(&status) {
+            let detail = read_error_body(&res);
+            drop(task);
+            let _ = host::log(LogLevel::Warn, &format!("route_api: HTTP {status} {detail}"));
+            push(view, json!({
+                "op": "error",
+                "message": api_failure_text(status, &model, &detail)
+            }))?;
+            return Ok(());
+        }
+        if !looks_like_event_stream(&res.headers()) {
+            // Some gateways answer 200 with a JSON error or a non-stream body.
+            let detail = read_error_body(&res);
+            drop(task);
+            push(view, json!({
+                "op": "error",
+                "message": format!("模型接口未返回流式响应（HTTP {status}，模型 {model}）：{detail}")
+            }))?;
+            return Ok(());
+        }
+        let mut events = res.events();
+        // Alive signal for the page watchdog and the status line.
+        push(view, json!({ "op": "status", "text": format!("已连接 {model}，等待回复…") }))?;
+
         let mut reply = String::new();
-        self.cancel_requested = false;
-        while let Some(event) = events.next(10_000)? {
-            if self.cancel_requested {
+        let mut chunks: u32 = 0;
+        let mut idle_ms: u64 = 0;
+        let mut cancelled = false;
+        let mut stream_error: Option<String> = None;
+        // `send` already cleared cancel_requested; a `cancel` message that
+        // arrives while the stream is running sets it and is honoured here
+        // (the IDE's own task cancel is honoured through `task.is_cancelled`).
+        loop {
+            if self.cancel_requested || task.is_cancelled() {
+                cancelled = true;
                 break;
             }
-            if event.data == "[DONE]" {
-                break;
+            match events.next(2_000)? {
+                Some(event) => {
+                    idle_ms = 0;
+                    if event.data == "[DONE]" {
+                        break;
+                    }
+                    let value: Value = serde_json::from_str(&event.data).unwrap_or_default();
+                    if value["type"].as_str() == Some("error") {
+                        let detail = api_error_detail(event.data.as_bytes());
+                        stream_error = Some(api_failure_text(status, &model, &detail));
+                        break;
+                    }
+                    let text = extract_delta(provider, &value);
+                    if !text.is_empty() {
+                        reply.push_str(&text);
+                        chunks += 1;
+                        task.report(chunks, None, Some("正在接收回复…"));
+                        push(view, json!({ "op": "delta", "text": text }))?;
+                    }
+                }
+                None => {
+                    // `None` means either the body ended or this read brought
+                    // nothing within 2 s — `is_done` tells which. An idle read
+                    // is not the end of the stream.
+                    if events.is_done() {
+                        break;
+                    }
+                    idle_ms += 2_000;
+                    if idle_ms > api_timeout {
+                        stream_error = Some(format!(
+                            "模型接口在 {api_timeout} ms 内没有返回新数据，已停止等待（模型 {model}）"
+                        ));
+                        break;
+                    }
+                }
             }
-            let value: Value = serde_json::from_str(&event.data).unwrap_or_default();
-            let text = extract_delta(provider, &value);
-            if !text.is_empty() {
-                reply.push_str(&text);
-                push(view, json!({ "op": "delta", "text": text }))?;
-            }
+        }
+        drop(task);
+        if let Some(message) = stream_error {
+            let _ = host::log(LogLevel::Warn, &format!("route_api: stream error: {message}"));
+            push(view, json!({ "op": "error", "message": message }))?;
+            return Ok(());
         }
         if !reply.is_empty() {
             self.record("assistant", &reply);
+        }
+        if cancelled {
+            push(view, json!({ "op": "done" }))?;
+            push(view, json!({ "op": "status", "text": "已停止生成" }))?;
+            return Ok(());
         }
         push(view, json!({ "op": "done" }))
     }
@@ -625,10 +800,12 @@ impl Main {
                     .map(str::to_string)
                     .unwrap_or_else(|| setting_or("provider", "claude"))
             });
-        let backend = m["backend"]
+        let ide_backend = setting_or("backend", "agent");
+        let requested = m["backend"]
             .as_str()
             .map(str::to_string)
-            .unwrap_or_else(|| setting_or("backend", "agent"));
+            .unwrap_or_else(|| ide_backend.clone());
+        let backend = decide_backend(active.is_some(), &requested, &ide_backend).to_string();
         let prompt = self.build_prompt(&text, &context, ctx);
         self.record("user", &text);
         self.streaming = true;
@@ -968,7 +1145,13 @@ impl Views for Main {
                 } else if value.is_empty() {
                     "密钥为空，未写入钥匙串".to_string()
                 } else {
-                    match host::secret_set(name, value) {
+                    // Writing to the OS keychain can block on a credential
+                    // prompt; keep it inside a task so the 5 s call budget
+                    // does not kill the instance mid-import.
+                    let task = host::begin_task("AA GUI: 写入密钥", false);
+                    let result = host::secret_set(name, value);
+                    drop(task);
+                    match result {
                         Ok(()) => format!("API Key 已写入系统钥匙串（{name}），插件不会读回"),
                         Err(err) => format!("写入系统钥匙串失败：{}", error_text(&err)),
                     }
@@ -1179,5 +1362,59 @@ mod tests {
             join_base("https://gw.example.com/openai/", "/v1/chat/completions"),
             "https://gw.example.com/openai/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn configured_provider_always_routes_to_the_api() {
+        // A provider enabled in the panel is an API endpoint: even though the
+        // page still says "agent" (its default), sending must call the API.
+        assert_eq!(decide_backend(true, "agent", "agent"), "api");
+        assert_eq!(decide_backend(false, "agent", "agent"), "agent");
+        assert_eq!(decide_backend(false, "api", "agent"), "api");
+        assert_eq!(decide_backend(false, "agent", "api"), "api");
+        assert_eq!(decide_backend(true, "cli", "agent"), "cli");
+    }
+
+    #[test]
+    fn api_errors_become_actionable_messages() {
+        // one-api / new-api shape, as returned by the user's gateway.
+        let body = br#"{"error":{"code":"model_not_found","message":"No available channel for model deepseek-v4-pro under group aiprogramer","type":"new_api_error"}}"#;
+        let detail = api_error_detail(body);
+        assert_eq!(detail, "No available channel for model deepseek-v4-pro under group aiprogramer");
+        let text = api_failure_text(503, "deepseek-v4-pro", &detail);
+        assert!(text.contains("HTTP 503"));
+        assert!(text.contains("deepseek-v4-pro"));
+        assert!(text.contains("deepseek-v4-flash"), "hints at a model the gateway serves: {text}");
+
+        // Anthropic and OpenAI shapes.
+        assert_eq!(
+            api_error_detail(br#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#),
+            "invalid x-api-key"
+        );
+        assert_eq!(api_error_detail(br#"{"error":{"message":"Incorrect API key provided"}}"#), "Incorrect API key provided");
+        // Plain text and empty bodies never panic or return empty noise.
+        assert_eq!(api_error_detail(b"  bad gateway  "), "bad gateway");
+        assert_eq!(api_error_detail(b""), "");
+        let unauthorized = api_failure_text(401, "claude", "invalid x-api-key");
+        assert!(unauthorized.contains("令牌被拒绝"));
+        // Long details are capped.
+        assert_eq!(api_error_detail(&vec![b'x'; 2000]).chars().count(), 400);
+    }
+
+    #[test]
+    fn only_event_stream_content_type_counts_as_stream() {
+        let ct = |v: &str| vec![("Content-Type".to_string(), v.to_string())];
+        assert!(looks_like_event_stream(&ct("text/event-stream; charset=utf-8")));
+        assert!(looks_like_event_stream(&[]));
+        assert!(!looks_like_event_stream(&ct("application/json; charset=utf-8")));
+    }
+
+    #[test]
+    fn thinking_deltas_do_not_leak_into_the_reply() {
+        // deepseek-v4-flash streams reasoning as `thinking_delta` first.
+        let thinking = json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "hmm" } });
+        let answer = json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "pong" } });
+        assert_eq!(extract_delta("claude", &thinking), "");
+        assert_eq!(extract_delta("claude", &answer), "pong");
     }
 }

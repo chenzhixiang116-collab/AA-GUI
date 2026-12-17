@@ -37,6 +37,8 @@
     version: 1,
     provider: 'claude',
     backend: 'agent',
+    activeModel: '',
+    activeName: '',
     chips: [],
     messages: [],
     contextFiles: [],
@@ -49,6 +51,11 @@
   var suggestions = [];
   var suggIndex = 0;
   var suggTrigger = null;
+  // If the plugin instance is killed by the host (e.g. a call over its time
+  // budget) or the request hangs, no done/error ever arrives. The watchdog
+  // then ends the stuck spinner instead of leaving the chat "生成中" forever.
+  var WATCHDOG_MS = 30000;
+  var watchdog = null;
 
   /* ---------- bridge ---------- */
 
@@ -282,12 +289,50 @@
     dot.className = 'dot' + (tone ? ' ' + tone : '');
   }
 
+  function clearWatchdog() {
+    if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+  }
+
+  function armWatchdog() {
+    clearWatchdog();
+    if (!state.streaming) return;
+    watchdog = setTimeout(function () {
+      watchdog = null;
+      if (!state.streaming) return;
+      showStreamError('等待超时：' + Math.round(WATCHDOG_MS / 1000)
+        + ' 秒内没有收到插件的任何响应，插件可能因超时被宿主重启，或请求已卡住。请重试；若反复出现，请打开 设置 › 插件 查看 AA GUI 状态。');
+    }, WATCHDOG_MS);
+  }
+
   function setStreaming(on) {
     state.streaming = on;
     $('btn-send').disabled = on;
     $('btn-cancel').hidden = !on;
     $('hint').textContent = on ? '正在生成…' : 'Enter 发送 · Shift+Enter 换行';
-    status(on ? '正在等待回复…' : '', on ? 'busy' : '');
+    if (on) { status('正在等待回复…', 'busy'); armWatchdog(); }
+    else { clearWatchdog(); status(''); }
+  }
+
+  /** End the current turn with a visible, persisted-as-error bubble. */
+  function showStreamError(msg, capability) {
+    if (currentBubble) { currentBubble.remove(); currentBubble = null; }
+    currentText = '';
+    var el = makeMessage('assistant', '', { error: true });
+    el.innerHTML = '<div class="error-head">' + escapeHtml(msg) + '</div>';
+    if (capability) {
+      var actions = document.createElement('div');
+      actions.className = 'error-actions';
+      var btn = document.createElement('button');
+      btn.className = 'link-btn';
+      btn.textContent = '去授权';
+      btn.onclick = function () { post({ op: 'open-permissions' }); };
+      actions.appendChild(btn);
+      el.appendChild(actions);
+    }
+    showEmpty(false);
+    setStreaming(false);
+    status(msg, 'error');
+    scrollToBottom();
   }
 
   function remember() {
@@ -324,7 +369,29 @@
   }
 
   function renderBackend() {
-    $('backend-label').textContent = BACKEND_LABEL[state.backend] || state.backend;
+    var label = BACKEND_LABEL[state.backend] || state.backend;
+    if (state.backend === 'api' && state.activeModel) label = 'API · ' + state.activeModel;
+    $('backend-label').textContent = label;
+    $('backend-pill').title = state.activeName ? ('当前供应商：' + state.activeName) : '';
+  }
+
+  /** Mirror the settings panel: a provider that is enabled there is an API
+   * endpoint (Base URL / model / key), so chat must use the API backend
+   * instead of opening a native Agent task. */
+  function applySettings(s) {
+    if (!s || !Array.isArray(s.providers)) return;
+    var active = null;
+    s.providers.forEach(function (p) { if (p && p.id === s.activeId) active = p; });
+    if (active) {
+      state.backend = 'api';
+      state.activeModel = active.model || '';
+      state.activeName = active.name || '';
+    } else {
+      state.activeModel = '';
+      state.activeName = '';
+      if (state.backend === 'api') state.backend = 'agent';
+    }
+    renderBackend();
   }
 
   /* ---------- incoming protocol ---------- */
@@ -342,6 +409,7 @@
         }
         currentText += String(m.text || '');
         setBubbleHtml(currentBubble, currentText, true);
+        armWatchdog();
         scrollToBottom();
         break;
       case 'done':
@@ -355,25 +423,7 @@
         setStreaming(false);
         break;
       case 'error':
-        if (currentBubble) { currentBubble.remove(); currentBubble = null; }
-        currentText = '';
-        var msg = String(m.message || '请求失败');
-        var el = makeMessage('assistant', '', { error: true });
-        el.innerHTML = '<div class="error-head">' + escapeHtml(msg) + '</div>';
-        if (m.capability) {
-          var actions = document.createElement('div');
-          actions.className = 'error-actions';
-          var btn = document.createElement('button');
-          btn.className = 'link-btn';
-          btn.textContent = '去授权';
-          btn.onclick = function () { post({ op: 'open-permissions' }); };
-          actions.appendChild(btn);
-          el.appendChild(actions);
-        }
-        showEmpty(false);
-        setStreaming(false);
-        status(msg, 'error');
-        scrollToBottom();
+        showStreamError(String(m.message || '请求失败'), m.capability);
         break;
       case 'restore':
         if (m.state && m.state.version === 1) {
@@ -414,6 +464,14 @@
         break;
       case 'status':
         status(m.text || '');
+        armWatchdog();
+        break;
+      case 'settings':
+        applySettings(m.settings);
+        break;
+      case 'settings-saved':
+        // The panel just changed the active provider; refresh the pill.
+        post({ op: 'get-settings' });
         break;
       default:
         break;
@@ -449,7 +507,16 @@
     if (/^\/clear\b/.test(text)) { state.messages = []; renderAll(); el.value = ''; autoGrow(); return; }
     if (/^\/diff\b/.test(text)) { openDiff(); el.value = ''; autoGrow(); return; }
     if (/^\/settings\b/.test(text)) { window.AAGUISettings.open(); el.value = ''; autoGrow(); return; }
-    if (/^\/agent\b/.test(text)) { state.backend = 'agent'; renderBackend(); remember(); el.value = ''; autoGrow(); return; }
+    if (/^\/agent\b/.test(text)) {
+      el.value = '';
+      autoGrow();
+      if (state.activeName || state.activeModel) {
+        status('已启用供应商「' + (state.activeName || state.activeModel) + '」，消息走 API 后端；要派发原生 Agent 任务，请先在设置里停用该供应商');
+      } else {
+        state.backend = 'agent'; renderBackend(); remember();
+      }
+      return;
+    }
     if (/^\/explain\b/.test(text)) { text = '解释当前选中的代码'; }
 
     state.messages.push({ role: 'user', text: text, chips: chips });
@@ -615,4 +682,5 @@
   });
   onMessage(handleMessage);
   post({ op: 'ready' });
+  post({ op: 'get-settings' });
 })();
