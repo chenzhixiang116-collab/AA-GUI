@@ -49,7 +49,7 @@ openidea-plugin build         # cargo build --release --target wasm32-wasip2 →
 openidea-plugin check         # 按安装规则校验清单、贡献点、SVG 与组件
 openidea-plugin pack          # 未签名包，本地调试用
 openidea-plugin pack . --key <publisher>.key --publisher chenzhixiang116-collab   # 签名包，私钥放仓库外
-openidea-plugin check ../chenzhixiang116-collab.aa-gui-0.1.0.oiplugin   # 解包后按安装流程再校验一次
+openidea-plugin check ../chenzhixiang116-collab.aa-gui-0.2.0.oiplugin   # 解包后按安装流程再校验一次
 openidea-plugin link          # 链接到 IDE 插件目录，免安装调试
 openidea-plugin links         # 查看当前链接
 openidea-plugin unlink        # 撤销链接
@@ -176,8 +176,8 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 - Claude 配置 JSON 导入：`_dev/check-claude-json.js` 用 Node 断言 `parseClaudeConfig` / `claudeConfigOf`（用户给的 env 样例映射出 1 个供应商 + 3 条去重模型 + 5 组 modelMap，令牌只出现在返回值里、生成的 JSON 只含 `{{secret:anthropic-key}}` 占位符）；无头 Chrome 跑通「导入弹窗粘贴 → 新增供应商并设为当前 → 模型页多出默认模型 → 编辑弹窗的配置 JSON 框不含明文令牌 → 从 JSON 应用第二份配置」全链路，截图确认弹窗布局。
 - 设置面板用无头 Chrome 点通：打开/关闭面板、tab 切换、添加供应商（5→6 张卡片）、启用、模型页、添加模型（2→3 张）、返回；亮/暗主题截图确认布局与 `--openidea-*` 变量一致。
 - `openidea-plugin build` 通过：`dist/plugin.wasm` 455.7 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，13 个能力按风险分级列出（12 个 Low/Medium + 1 个 High：`project.write`，理由已写入 `[capabilities.reasons]` 与下文「能力与权限说明」），**零 warning**（多页 schema、`presentation` / `when`、`net:setting:` / `net.http:setting:`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
-- 清单显示名 **AA GUI**（All Agent GUI），`check` 输出 `chenzhixiang116-collab.aa-gui 0.1.0 — AA GUI`；publisher 定为 `chenzhixiang116-collab`，`id` 已随之改为 `chenzhixiang116-collab.aa-gui`，`homepage` 指向公开仓库。
-- 签名打包 `pack --key ... --publisher chenzhixiang116-collab` 产出 `chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang116-collab）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。当前开发签名包 `_dev/aa-gui-claude-json-dev.oiplugin` 172.4 KiB，已含设置面板与 Claude JSON 导入；修复发送链路的开发包是 `_dev/aa-gui-send-fix-dev.oiplugin` 185.8 KiB，加入左下角模式/模型选择器后的开发包是 `_dev/aa-gui-pickers-dev.oiplugin` 192.8 KiB；包含「API Base URL 始终可见 + 打开 General 直达 + 主机授权提示条」修复的开发包是 `_dev/aa-gui-host-auth-dev.oiplugin` 196.1 KiB；加入编码模式（路线 D，AA GUI 自己读写项目文件）与 `project.write` 能力的最新开发包是 `_dev/aa-gui-coding-dev.oiplugin` 217.3 KiB（均未签名，`check` ok）。最新这个 217.3 KiB 的版本额外修复了「模型用普通代码块输出工具命令导致命令被当成回答贴出来」与「追问/撤回时没有对话上下文」两个问题。。
+- 清单显示名 **AA GUI**（All Agent GUI），`check` 输出 `chenzhixiang116-collab.aa-gui 0.2.0 — AA GUI`；publisher 定为 `chenzhixiang116-collab`，`id` 已随之改为 `chenzhixiang116-collab.aa-gui`，`homepage` 指向公开仓库。
+- 签名打包 `pack --key ... --publisher chenzhixiang116-collab` 产出 `chenzhixiang116-collab.aa-gui-0.2.0.oiplugin`（218.3 KiB，signed by chenzhixiang116-collab；v0.1.0 时为约 150 KiB）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。当前开发签名包 `_dev/aa-gui-claude-json-dev.oiplugin` 172.4 KiB，已含设置面板与 Claude JSON 导入；修复发送链路的开发包是 `_dev/aa-gui-send-fix-dev.oiplugin` 185.8 KiB，加入左下角模式/模型选择器后的开发包是 `_dev/aa-gui-pickers-dev.oiplugin` 192.8 KiB；包含「API Base URL 始终可见 + 打开 General 直达 + 主机授权提示条」修复的开发包是 `_dev/aa-gui-host-auth-dev.oiplugin` 196.1 KiB；加入编码模式（路线 D，AA GUI 自己读写项目文件）与 `project.write` 能力的最新开发包是 `_dev/aa-gui-coding-dev.oiplugin` 217.3 KiB（均未签名，`check` ok）。最新这个 217.3 KiB 的版本额外修复了「模型用普通代码块输出工具命令导致命令被当成回答贴出来」与「追问/撤回时没有对话上下文」两个问题。。
 - 发送修复的前端行为用 `_dev/check-send-ux.js`（Node + 假时钟 + DOM stub，直接跑真实 `settings.js` + `app.js`）验证：启用供应商后顶栏显示 `编码 · deepseek-v4-flash`、`send` 的 `backend` 为 `auto`（插件据此走编码循环）并带 `model`；编码模式下 150 s 无响应会弹出「等待超时」错误并恢复发送按钮（`delta`/`status` 仍会重置计时）；正常流、`delta` 重置看门狗、插件侧 `error` 呈现、`capability + page:"general"` 的未授权错误气泡给出「打开通用设置」（发 `{op:'open-settings', page:'general'}`）与「打开权限页」、普通 `capability` 错误仍只有单个「去授权」按钮，均通过。
 - 模式/模型选择器用 `_dev/check-pickers.js`（Node + DOM stub + 假桥接）验证：默认 `编码模式 | deepseek-v4-flash`、模型菜单列出主模型 + 去重后的映射 + 管理入口、选中后发 `set-active-model` 并即时更新顶栏与胶囊、模式菜单三项（编码模式 / 对话模式 / 原生 Agent 任务）且当前项打勾、切到「原生 Agent 任务」后 `send.backend="agent"` 且不带 `model`、切回 `对话模式` 后 `send.backend="api"` 且带所选的 `model`、切到/恢复 `coding` 后 `send.backend="coding"` 且带所选的 `model`、Escape 关闭菜单、旧快照恢复为 auto（→ 编码模式）、无启用供应商时拒绝选 `对话模式` 与 `编码模式` 并显示提示。用无头 Chrome 截图确认了 560 px 下的两个弹出菜单，以及 300 / 360 px 窄面板下的胶囊行布局（窄屏 选区/Diff 收成图标、模式只留图标、模型名保留完整）。网关协议方面，用真实令牌只读探测过用户配置的网关：`GET /v1/models` 只返回 `deepseek-flash`、`deepseek-v4-flash`，`deepseek-v4-pro` 返回 503 `model_not_found`；`/v1/messages` + `Authorization: Bearer` 在 `deepseek-v4-flash` 上返回标准 Anthropic SSE（先 `thinking_delta` 后 `text_delta`）。
 - 本机 IDE 为 **OpenIDEA 0.1.60**（`D:\dev\OpenIDEA\openidea.exe`），与 CLI / SDK tag 一致；`openidea-plugin link` 已写入 `%APPDATA%\ai.l0ng.openidea\plugins\links.json`，`links` 可查。
@@ -242,18 +242,20 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | `id` 前缀与 publisher | ✅ publisher `chenzhixiang116-collab`，id `chenzhixiang116-collab.aa-gui`，符合 registry 的 `<publisher>.<name>` 规则 |
 | Ed25519 密钥 + 签名包 | ✅ 已生成签名包（150.3 KiB，**signed by chenzhixiang116-collab**）；私钥存于仓库外 `../_private/`，`.gitignore` 已排除 `*.key` |
 | 公开开源仓库 + 开源许可证文件 | ✅ [chenzhixiang116-collab/AA-GUI](https://github.com/chenzhixiang116-collab/AA-GUI)（public），`LICENSE` 为 MIT，manifest 已写 `license` 与 `homepage` |
-| README 逐条说明高风险能力用途 | ✅ 已补「能力与权限说明」章节，逐条列出各能力的用途与拒绝后的降级，并说明为何不申请 `process:` 能力（最新开发版为 13 个能力，含 1 个 High：`project.write`，已单列一节说明；此前的设置面板版为 12 个、零 High；已发布的 v0.1.0 为 9 个） |
-| 自己的 GitHub Release 附件 + SHA-256 | ✅ [Release v0.1.0](https://github.com/chenzhixiang116-collab/AA-GUI/releases/tag/v0.1.0) 已上传签名包，附件 digest 与条目里的 SHA-256 一致 |
-| `publishers/<publisher>.toml` 与 `plugins/<id>.toml` PR | ✅ 已提交 [l0ng-ai/openidea-plugins#812](https://github.com/l0ng-ai/openidea-plugins/pull/812)，待维护者审核（新 publisher / 新插件需人工 review） |
+| README 逐条说明高风险能力用途 | ✅ 已补「能力与权限说明」章节，逐条列出各能力的用途与拒绝后的降级，并说明为何不申请 `process:` 能力（当前 13 个能力，含 1 个 High：`project.write`，已单列一节说明；此前的设置面板版为 12 个、零 High；v0.1.0 为 9 个） |
+| 自己的 GitHub Release 附件 + SHA-256 | ✅ [Release v0.2.0](https://github.com/chenzhixiang116-collab/AA-GUI/releases/tag/v0.2.0) 已上传签名包（223492 bytes），附件 digest 与条目里的 SHA-256 一致；v0.1.0 的附件仍在 |
+| `publishers/<publisher>.toml` 与 `plugins/<id>.toml` PR | ✅ [l0ng-ai/openidea-plugins#812](https://github.com/l0ng-ai/openidea-plugins/pull/812) 已合并（0.1.0 上架）；0.2.0 的版本 PR 是 [#824](https://github.com/l0ng-ai/openidea-plugins/pull/824)，保留 0.1.0 条目并追加 `[[versions]]`，已说明新增的 `project.write` High 能力 |
 | 无混淆/压缩代码 | ✅ 源码与 wasm 均由 `cargo build` 直出 |
 
-**发布产物**（供 registry PR 使用，私钥不入库）——以下是**已发布的 v0.1.0**，不含之后开发的自定义设置面板、Claude 配置 JSON 导入、模式/模型选择器与编码模式（含 `project.write` 能力）；这些都在开发版里，待新版本（计划 0.2.0）重新打包、替换 Release 附件并更新 registry 条目（能力清单变化需在 PR 里说明）：
+**发布产物**（供 registry PR 使用，私钥不入库）——当前申请上架的是 **v0.2.0**，包含自定义设置面板、Claude 配置 JSON 导入、模式/模型选择器、编码模式（含 `project.write` 能力）、工具格式容错与对话上下文修复：
 
 - 公钥（`keygen` 输出）：`7HTSANvX9ULWiK84A2GW1Dy5h1gepY7GjUG+6FH1LT8=`
-- 包：`chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（150.3 KiB）
-- SHA-256：`cec1631638ff7641ce2b78e0b772be100b5ff87154e0edb3deae2b53242f54c8`
-- 已发布 Release 标签 `v0.1.0`，附件 URL：`https://github.com/chenzhixiang116-collab/AA-GUI/releases/download/v0.1.0/chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`
-- registry PR：[l0ng-ai/openidea-plugins#812](https://github.com/l0ng-ai/openidea-plugins/pull/812)
+- 包：`chenzhixiang116-collab.aa-gui-0.2.0.oiplugin`（223492 bytes / 218.3 KiB，signed by chenzhixiang116-collab）
+- SHA-256：`aa4a9dce26381625f028c005095c7507ff6a1bfad032d22a13d38c437d48509e`
+- Release 标签 `v0.2.0`，附件 URL：`https://github.com/chenzhixiang116-collab/AA-GUI/releases/download/v0.2.0/chenzhixiang116-collab.aa-gui-0.2.0.oiplugin`
+- registry 条目：保留 0.1.0（`cec1631638ff7641ce2b78e0b772be100b5ff87154e0edb3deae2b53242f54c8`）+ 追加 0.2.0
+- 版本 PR：[l0ng-ai/openidea-plugins#824](https://github.com/l0ng-ai/openidea-plugins/pull/824)（此前 [#812](https://github.com/l0ng-ai/openidea-plugins/pull/812) 已合并，0.1.0 上架）
+- 本地按 registry CI 链验证：17 项 unittest OK、`registry.py validate --base upstream/main --author chenzhixiang116-collab` 无 problems、下载附件 SHA 一致、`openidea-plugin check` `ok`、`openidea-plugin index` 对 0.1.0 / 0.2.0 验签通过（保留 0.2.0，13 个能力）。
 
 维护规则：新 release 出来后若 `check` 失败会在 registry 开 issue，30 天内没有修好的版本就被下架；换密钥要用 `endorse` 让旧密钥给新密钥背书，否则用户更新时会看到「签名者变更」确认。
 
@@ -262,5 +264,5 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 - 编码模式（路线 D）已落地：插件内多轮工具循环（read / list / search / write），不依赖供应商的 function calling，不跑终端命令；后续可加 `edit` 局部替换（`apply_document_edits`，已有 `editor.write`）、Diff 审阅与构建 / 测试命令（需重新申请 `process:` High 风险能力）。
 - 阶段 3：`@` 引用与选区的真实上下文权重、`/` 命令的服务端分发、图片粘贴（`clipboard.read`）；设置面板与 Claude 配置 JSON 导入已随自定义 web view 设置页落地，待发新版本。
 - 阶段 4：`open_diff` / `open_file_diff` 的 AI 改动审阅、`apply-edit` 的完整编辑数组、AI Commit Message（`vcs.read` / `vcs.write`）。
-- 阶段 5：会话导出、打包签名与发布市场（见上节缺口）。
+- 阶段 5：会话导出；打包签名与发布市场已随 v0.2.0 走完（见上节发布产物），剩余维护者审核与索引发布。
 - 路线 C：本机 CLI（PTY 协议）目前只在设置里占位，代码明确返回未实现；因此 v0.1.0 不申请 `process:` 能力，待实现后随新版本声明。
