@@ -1,0 +1,197 @@
+# AA GUI (All Agent GUI) for OpenIDEA
+
+**AA GUI = All Agent GUI**：在 OpenIDEA 右侧工具窗口里，用一个统一的图形界面跟 Claude Code、Codex 与 OpenAI 兼容模型对话。网页视图负责 GUI，Rust/WASM 插件负责会话、上下文、后端路由与持久化。
+
+按《CC GUI for OpenIDEA —— 完整技术方案》动手做的插件工程，交互设计借鉴开源项目 [jetbrains-cc-gui](https://github.com/zhukunpenglinyutong/jetbrains-cc-gui)（MIT，下称「开源 CC GUI」）。两套插件体系完全不同，**没有复用其任何一行源码**：本工程基于 OpenIDEA 官方 SDK / WIT，以 WebAssembly 组件重新实现。详见「来源与致谢」。
+
+当前落地的是**阶段 0～2 的可运行工程骨架**：右侧工具窗口 + 完整聊天 GUI + 主题跟随 + 消息桥接 + 路线 A（派生原生 Agent）与路线 B（HTTPS API 流式）两套后端。阶段 3～5 的上下文联动、编辑器联动、打包发布按协议预留了接口，未全部实现。
+
+## 来源与致谢
+
+交互设计借鉴开源 **CC GUI**（JetBrains 插件）：[github.com/zhukunpenglinyutong/jetbrains-cc-gui](https://github.com/zhukunpenglinyutong/jetbrains-cc-gui)，MIT 许可。感谢原作者把侧边栏对话、`@` 文件引用、斜杠命令、供应商管理、Diff 审阅与 Agent 联动这套交互做出来并开源。
+
+借鉴的是**交互思路，不是代码**。原项目是 JetBrains 平台插件（Java/Kotlin + IntelliJ Platform API）；本工程是 OpenIDEA 的 WebAssembly 组件（`wasm32-wasip2`，面向 `openidea:plugin@1.23` 的 WIT world），用 Rust 通过官方 SDK 的 `Views` / `host::*` 实现，界面是沙箱 iframe 里的网页视图，靠 `postMessage` 桥接通信。两套体系的清单格式、能力模型、生命周期、视图渲染、设置页机制都不兼容，源码无法移植。本工程未复制、未包含原项目的任何源码或资源文件（图标为自行绘制）。
+
+## 目录
+
+```
+cc-gui-oi/
+├── plugin.toml              # 清单：身份、能力、贡献点
+├── Cargo.toml               # cdylib，依赖 openidea-plugin SDK
+├── src/lib.rs               # Plugin + Views + 消息分发 + 后端路由 + 单测
+├── web/
+│   ├── index.html           # 聊天面板骨架
+│   ├── app.js               # 消息协议、渲染、输入交互、预览桥接
+│   └── style.css            # --openidea-* 主题变量
+├── icons/
+│   ├── icon.svg             # 插件图标（设置/市场），icon-dark 为暗色变体
+│   ├── icon_dark.svg
+│   └── chat.svg             # 工具窗口条纹图标（16×16，具体色值）
+├── settings/
+│   ├── general.json         # 后端/供应商/模型/上下文/超时
+│   ├── providers.json       # 供应商管理表格（array of object）
+│   └── models.json          # 自定义模型表格
+├── locales/zh-CN.json       # 清单、设置页标题、选项与能力说明的中文翻译
+├── dist/plugin.wasm         # openidea-plugin build 产出（333.2 KiB，plugin API 1.23）
+└── .gitignore
+```
+
+## 构建与运行
+
+本机已装好 rustup（stable `x86_64-pc-windows-msvc`，rustc 1.100.1）、`wasm32-wasip2` target 与 `openidea-plugin` CLI（v0.1.60）。以下命令**均已实跑通过**：
+
+```sh
+cd cc-gui-oi
+cargo test                    # 4 passed，SDK 自带模拟宿主，不启动 IDE
+openidea-plugin build         # cargo build --release --target wasm32-wasip2 → dist/plugin.wasm，然后自动 check
+openidea-plugin check         # 按安装规则校验清单、贡献点、SVG 与组件
+openidea-plugin pack          # 未签名包，本地调试用
+openidea-plugin pack . --key <publisher>.key --publisher chenzhixiang666   # 签名包，私钥放仓库外
+openidea-plugin check ../chenzhixiang666.aa-gui-0.1.0.oiplugin   # 解包后按安装流程再校验一次
+openidea-plugin link          # 链接到 IDE 插件目录，免安装调试
+openidea-plugin links         # 查看当前链接
+openidea-plugin unlink        # 撤销链接
+```
+
+> CLI 也可从仓库源码安装：`cargo install --locked --git https://github.com/l0ng-ai/openidea ide-host --bin openidea-plugin --tag v0.1.60`（与 SDK tag 对齐）。官方 Release 只提供 Linux 版 CLI 二进制，Windows 需自行编译；本机首次编译 `ide-host` 耗时约 31 分钟（`opt-level=3` + `linker-plugin-lto`）。
+
+IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 → 选中插件 → **查看权限…** → 允许 → 用 **查找操作** 运行 `AA GUI: Ask Selected Code`（`Ctrl+Alt+L`）或 `AA GUI: Focus Chat Input`（`Ctrl+Alt+G`）。改动后在插件详情点 **从磁盘重新加载**。
+
+`web/index.html` 也可以直接用浏览器打开：检测不到 `window.openidea` 时会启用内存态的预览桥接（右上角显示「预览」），用同一套消息协议模拟流式回复，方便脱离 IDE 调界面。预览桥接不落盘、不联网。
+
+## 设置功能
+
+设置走官方 `[contributes.settings]` 的**多页**形态（API 1.3），三页都在 **设置 › 插件 › AA GUI** 下：
+
+| 页 | schema | 内容 |
+| --- | --- | --- |
+| `general` | `settings/general.json` | `backend`（segmented）、`provider`（select）、`model`、 Streaming、`maxContextFiles`（slider）、`apiTimeoutMs` 与 `cliProgram`（用 `when` 按后端联动隐藏） |
+| `providers` | `settings/providers.json` | `providers` 供应商管理表格（`kind` / `baseUrl` / `model` / `enabled` / `useLocalSettings`），`useCliLogin` 凭据开关 |
+| `models` | `settings/models.json` | `customModels` 自定义模型表格（模型 ID、上下文窗口、默认项） |
+
+表格用 `array` + `items: {type: object, properties: ...}`，IDE 提供行内编辑、增删行、Apply/OK/Cancel。`presentation`、`enumOptions`、`when` 是 API 1.21 的控件能力，`^1.21` 已覆盖。`[[contributes.settings.pages.actions]]` 挂了三个动作：`test-provider`、`import-providers`、`export-providers`，都在 `run_command` 里实现；`Export` 把配置 JSON 复制到剪贴板，`Import` 读剪贴板并校验后引导到设置表格（**设置值由 IDE 管理，插件无权写入**），`Test` 只报告配置与凭据状态、不发网络请求。GUI 顶栏的设置按钮现在直接打开 `providers` 页。
+
+**与原版 CC GUI 的差距（要说实话）**：原版截图里那种「供应商管理」是独立窗口里的自定义界面——三段 tab（Claude Code / Codex / CLI）、卡片式供应商列表、导入/导出/添加按钮、蓝色「启用」按钮、「管理模型」入口。官方明确不支持自定义 web 设置页，所以本工程给的是 IDE 原生生成的表格表单，功能等价但视觉与交互不是一回事；供应商的「启用/切换/删除」由表格行的编辑替代，没有一键启停按钮。要 100% 复刻只能另做一个 web view 设置页（新增 `[[contributes.views]]` 或 `dialogs` 贡献点），把配置读写改成插件自管存储，那是阶段 3 的工作量。
+
+### 侧边栏图标
+
+第一版 `views.icon = "web/icons/chat.svg"` 的 SVG 用了 `stroke="currentColor"`。宿主把视图图标当独立资源（`viewIcon/<id>` asset）渲染，`currentColor` 不继承外部 CSS 颜色，深色主题下落成默认黑色，于是条纹上只剩选中态的灰方块。本机已装插件的图标全部使用具体色值（`#6C707E`、`#2563eb` 等），已对齐：`icons/chat.svg` 16×16 中性灰线性图标，另加顶层 `icon = "icons/icon.svg"` 与 `icon-dark = "icons/icon_dark.svg"` 供 **设置 › 插件** 与市场展示。三个 SVG 都在 `.oiplugin` 包内并经过 `check` 的 SVG 消毒器。
+
+## 消息协议
+
+页面 → 插件（`openidea.postMessage`）：
+
+| op | 载荷 | 处理 |
+| --- | --- | --- |
+| `ready` | — | 回 `restore` 快照、`session` 历史、`context` 文件候选 |
+| `state` | `{version:1, provider, backend, chips}` | 缓存到实例内存，只保留白名单字段 |
+| `send` | `{text, context, provider, backend}` | 组装上下文 → 按后端路由 |
+| `cancel` | — | 停止流式并回 `done` |
+| `new-session` | — | 新建会话并持久化 |
+| `insert-file` | `{path}` | 校验可读后回 `context` 芯片 |
+| `ask-selection` | — | 读编辑器选区，回 `prompt` |
+| `apply-edit` | `{edits:[...]}` | `editor.write` 应用改动 |
+| `open-settings` / `open-permissions` | — | 宿主设置 / 权限页 |
+| `open-diff` / `pty-*` | — | **IDE 页面协议**，宿主直接处理，插件不转发 |
+
+插件 → 页面（`host::post_view_message`）：`delta`、`done`、`error`、`restore`、`session`、`context`、`prompt`、`focus-input`、`status`。
+
+能力被拒时返回 `Error::Denied("<capability>")`，插件不崩溃：`agents` 被拒会把提示词复制进剪贴板（若 `clipboard` 已授权）并回带「去授权」按钮的错误卡片。
+
+## 与原始技术文档核实后的修正
+
+写之前把官方文档、WIT 和 Rust SDK 源码拉下来核对过，以下以官方实现为准：
+
+1. **API 版本**：官网概览写最新已发布 **1.23.0**（随 OpenIDEA 0.1.60），`main` 为 **1.24.0**；仓库 `plugins/README.md` 的 WIT 包名是 `openidea:plugin@1.24.0`。文档引用的「1.7.0 / 1.6.0」来自未更新的 API 参考页缓存。
+2. **`engines.openidea`**：文档的 `^1.7` 用不了它自己要求的 `[capabilities] reasons`（1.19）、`start_agent_task`（1.21）、`fetch_stream`（1.19）。改为 `^1.21`，可覆盖已发布的 1.23，又不需要尚未发布的 1.24。
+3. **`agents` 风险等级**：官方能力表为 **中**，不是文档写的「高风险」。真正的高风险是 `process:`、`fs.write:`、`ide.commands` 等。`agents` 与 `start_agent_task` 需要受信任项目。
+4. **函数名**：`host::post_view_message(view, text)`、`host::start_agent_task(&NewTask { provider, prompt, fork })`、`host::fetch_stream(&HttpRequest)`、`host::setting_string`、`ViewEvent::Message(String)` 均按 SDK 源码核对；`Views::render` 的 viewport 参数是 `Option<Viewport>` 而非 `Option<&Viewport>`。**版本差异**：tag `v0.1.60`（API 1.23）的 SDK 对外只导出 `host::storage::{get,set,delete,keys}`，`storage_get/set` 是其私有 `imp` 模块里的内部函数；`main`（1.24）上才直接导出 `host::storage_get/set`。`Cargo.toml` 锁的是 tag，因此本工程用 `host::storage::get/set`。
+5. **图标路径**：`views.icon` 是「内置图标名或包内 SVG 相对路径」。`ui_points.rs` 会把 `.svg` 结尾的路径 `read_icon` 后存成 `viewIcon/<id>` asset 并 `out.files.push(path)` 收进包，所以放 `icons/` 与放 `web/` 都能打包；本机已装的 12 个插件一律用 `icons/*.svg`，本工程已对齐为 `icons/chat.svg`。
+6. **设置 schema**：按官方 `properties` + 每项必带 `default` 的格式，用 `host::setting*` 读取；`[[contributes.secrets]]` 的密钥只能通过 `{{secret:name}}` 占位符注入请求头。
+7. **设置页的边界**：官方明确写 `Custom web settings pages are unsupported; use a plugin view for other custom UI`。所以设置页只能是 IDE 按 schema 生成的表单/表格，做不到原版 CC GUI 那种带 tab、卡片、蓝色启用按钮的完全自定义界面；要做后者只能另开一个 web view 页面自己画。
+
+## 已验证 / 未验证
+
+已验证：
+
+- `plugin.toml`、`settings/*.json`、`locales/zh-CN.json` 格式合法，`web/app.js` 通过 `node --check`；网页 GUI 与流式消息链路用无头浏览器截图确认。
+- Rust API 签名对照 SDK 源码与 WIT 逐条核对；`cargo test` **4 passed, 0 failed**（新增设置动作后重跑仍通过）。
+- `openidea-plugin build` 通过：`dist/plugin.wasm` 333.2 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，11 个能力按风险分级列出，**零 warning**（多页 schema、`presentation` / `when`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
+- 清单显示名 **AA GUI**（All Agent GUI），`check` 输出 `chenzhixiang666.aa-gui 0.1.0 — AA GUI`；publisher 定为 `chenzhixiang666`，`id` 已随之改为 `chenzhixiang666.aa-gui`，`homepage` 指向公开仓库。
+- 签名打包 `pack --key ... --publisher chenzhixiang666` 产出 `chenzhixiang666.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang666）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。
+- 本机 IDE 为 **OpenIDEA 0.1.60**（`D:\dev\OpenIDEA\openidea.exe`），与 CLI / SDK tag 一致；`openidea-plugin link` 已写入 `%APPDATA%\ai.l0ng.openidea\plugins\links.json`，`links` 可查。
+
+未验证：修复后的侧边栏图标与三页设置在**真实 IDE 里**的显示（需在 **设置 › 插件** 里 _Reload_ 后目视确认）、能力授权对话框的实际交互、消息桥接端到端联通；`.oiplugin` 为未签名包，市场分发的签名、公开仓库与 registry PR 均未完成（见「上架」一节）。
+
+## 能力与权限说明
+
+上架审核要求 README 逐条说明每个 `net:` / `process:` 等高风险能力的用途。此处与 `plugin.toml` 的 `[capabilities.reasons]` 一致：
+
+**必需（Low）**
+
+| 能力 | 为什么需要 |
+| --- | --- |
+| `project.read` | 解析输入框里的 `@` 文件引用、读取文件内容拼进提示词、给补全弹窗列文件候选 |
+| `editor.read` | 「询问选中代码」命令读取当前编辑器选区 |
+| `storage` | 保存会话与消息历史，IDE 重启或插件实例被回收后能恢复 |
+
+**可选（Medium）**
+
+| 能力 | 为什么需要 | 拒绝后的行为 |
+| --- | --- | --- |
+| `agents` | 路线 A：把一条聊天消息派生为 IDE 原生 Agent 任务，复用权限审批、Diff 与 worktree | 把提示词复制到剪贴板并给出「去授权」提示，不崩溃 |
+| `net:api.anthropic.com` | 路线 B：直连 Anthropic Messages API 拿流式回复 | 走路线 A 或提示切换后端 |
+| `net:api.openai.com` | 路线 B：直连 OpenAI Chat Completions API 拿流式回复 | 同上 |
+| `secrets` | API Key 存进系统钥匙串；请求头用 `{{secret:name}}` 占位符由宿主注入，**插件自身从不读回密钥** | 报错提示先配置密钥 |
+| `clipboard` | 「导出供应商配置」把 JSON 复制到剪贴板；`agents` 被拒时兜底复制提示词 | 导出动作提示授权 |
+| `editor.write` | AI 建议的改动应用到当前编辑器 | 只展示 Diff，不回写 |
+
+**可选（High）**
+
+| 能力 | 为什么需要 | 当前状态 |
+| --- | --- | --- |
+| `process:claude` | 路线 C：复用本机已登录的 Claude Code CLI（PTY 协议） | **仅声明占位，代码明确返回「尚未实现」**；未获授权也可用其他后端 |
+| `process:codex` | 路线 C：复用本机已登录的 Codex CLI | 同上 |
+
+所有网络请求只发往清单里列出的两个域名，且仅在 `backend = "api"` 时触发；插件不收集、不上传任何遥测数据。
+
+## 上架 OpenIDEA 插件商店
+
+官方商店的真相：**没有网页后台可以提交**。默认市场是最新 release 的 `plugins-index.json`，由注册仓库 [`l0ng-ai/openidea-plugins`](https://github.com/l0ng-ai/openidea-plugins) 的 CI 生成，改动一小时内合并进 release。上架 = 把签名包挂到自己的 GitHub Release，然后在这个仓库提 PR。
+
+流程（依据 registry README 与 `plugins/README.md` §8）：
+
+1. `openidea-plugin keygen <publisher>.key` 生成 Ed25519 密钥（**私钥绝不入库**），打印公钥。
+2. `plugin.toml` 的 id 命名为 `<publisher>.<name>`，`build` 后 `openidea-plugin pack . --key <publisher>.key --publisher <publisher>` 生成带 `SIGNATURE.json` 的包。
+3. 把 `.oiplugin` 附到自己仓库的 GitHub Release，记下 SHA-256。
+4. 在 registry 提 PR，首次要加 `publishers/<publisher>.toml`（`name` / `owners` GitHub 账号 / `keys` 公钥），再加 `plugins/<id>.toml`（`repository` + 每个 `[[versions]]` 的 `version` / `package` URL / `sha256`）。
+5. CI 下载包、校验 SHA-256、跑 `openidea-plugin check`（对着最新 release）、按 publisher 公钥验签，通过后发布 `index.json`，一小时内进商店。
+
+**当前缺口**（对照上面逐项）：
+
+| 项 | 状态 |
+| --- | --- |
+| 可构建、可 `check` 通过、可打包 | ✅ 已就绪 |
+| `id` 前缀与 publisher | ✅ publisher `chenzhixiang666`，id `chenzhixiang666.aa-gui`，符合 registry 的 `<publisher>.<name>` 规则 |
+| Ed25519 密钥 + 签名包 | ✅ 已生成签名包（149.9 KiB，**signed by chenzhixiang666**）；私钥存于仓库外 `../_private/`，`.gitignore` 已排除 `*.key` |
+| 公开开源仓库 + 开源许可证文件 | ✅ [chenzhixiang666/AA-GUI](https://github.com/chenzhixiang666/AA-GUI)（public），`LICENSE` 为 MIT，manifest 已写 `license` 与 `homepage` |
+| README 逐条说明高风险能力用途 | ✅ 已补「能力与权限说明」章节，逐条列出 11 个能力的用途与拒绝后的降级 |
+| 自己的 GitHub Release 附件 + SHA-256 | ⚠️ SHA-256 已算好（见下），待建 Release 并上传 `.oiplugin` |
+| `publishers/<publisher>.toml` 与 `plugins/<id>.toml` PR | ❌ 待提交到 `l0ng-ai/openidea-plugins` |
+| 无混淆/压缩代码 | ✅ 源码与 wasm 均由 `cargo build` 直出 |
+
+**发布产物**（供 registry PR 使用，私钥不入库）：
+
+- 公钥（`keygen` 输出）：`7HTSANvX9ULWiK84A2GW1Dy5h1gepY7GjUG+6FH1LT8=`
+- 包：`chenzhixiang666.aa-gui-0.1.0.oiplugin`（149.9 KiB）
+- SHA-256：`4c45e96172aab707ff660d694b57826f96b6234824a413cc04a8fab810d9f80a`
+- 建议 Release 标签 `v0.1.0`，附件 URL：`https://github.com/chenzhixiang666/AA-GUI/releases/download/v0.1.0/chenzhixiang666.aa-gui-0.1.0.oiplugin`
+
+维护规则：新 release 出来后若 `check` 失败会在 registry 开 issue，30 天内没有修好的版本就被下架；换密钥要用 `endorse` 让旧密钥给新密钥背书，否则用户更新时会看到「签名者变更」确认。
+
+## 后续
+
+- 阶段 3：`@` 引用与选区的真实上下文权重、`/` 命令的服务端分发、图片粘贴（`clipboard.read`）；如要 100% 复刻原版设置界面，另开一个 web view 设置页。
+- 阶段 4：`open_diff` / `open_file_diff` 的 AI 改动审阅、`apply-edit` 的完整编辑数组、AI Commit Message（`vcs.read` / `vcs.write`）。
+- 阶段 5：会话导出、打包签名与发布市场（见上节缺口）。
+- 路线 C：本机 CLI（PTY 协议 + `process:` 授权）目前只在设置里占位，代码明确返回未实现。

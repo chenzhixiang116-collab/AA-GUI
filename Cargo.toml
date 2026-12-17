@@ -1,0 +1,21 @@
+[package]
+name = "cc-gui-oi"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Matches the released OpenIDEA 0.1.60 (plugin API 1.23.0).
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.60" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

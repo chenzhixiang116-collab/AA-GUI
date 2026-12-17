@@ -1,0 +1,25 @@
+{
+  "properties": {
+    "customModels": {
+      "type": "array",
+      "title": "Custom models",
+      "group": "Model catalogue",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "title": "Display name", "default": "My model" },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "enum": ["claude", "openai", "other"],
+            "default": "claude"
+          },
+          "modelId": { "type": "string", "title": "Model ID", "default": "claude-sonnet-4-5" },
+          "contextWindow": { "type": "integer", "title": "Context window", "default": 200000 },
+          "isDefault": { "type": "boolean", "title": "Default", "default": false }
+        }
+      },
+      "default": []
+    }
+  }
+}

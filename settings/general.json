@@ -1,0 +1,70 @@
+{
+  "properties": {
+    "backend": {
+      "type": "string",
+      "title": "Backend",
+      "group": "Engine",
+      "presentation": "segmented",
+      "enum": ["agent", "api", "cli"],
+      "default": "agent",
+      "enumOptions": [
+        { "value": "agent", "label": "Native Agent", "description": "Fork a native Agent task; reuses the IDE's permissions, Diff and worktrees" },
+        { "value": "api", "label": "API", "description": "Call the provider's HTTPS API directly with streamed replies" },
+        { "value": "cli", "label": "CLI", "description": "Reuse a locally signed-in CLI (not implemented yet)" }
+      ]
+    },
+    "provider": {
+      "type": "string",
+      "title": "Provider",
+      "group": "Engine",
+      "presentation": "select",
+      "enum": ["claude", "codex", "openai"],
+      "default": "claude",
+      "enumOptions": [
+        { "value": "claude", "label": "Claude Code" },
+        { "value": "codex", "label": "Codex" },
+        { "value": "openai", "label": "OpenAI API" }
+      ]
+    },
+    "model": {
+      "type": "string",
+      "title": "Model",
+      "group": "Engine",
+      "default": "claude-sonnet-4-5"
+    },
+    "streaming": {
+      "type": "boolean",
+      "title": "Streaming",
+      "group": "Engine",
+      "default": true
+    },
+    "maxContextFiles": {
+      "type": "integer",
+      "title": "Max context files",
+      "group": "Context",
+      "presentation": "slider",
+      "minimum": 1,
+      "maximum": 16,
+      "step": 1,
+      "default": 6
+    },
+    "apiTimeoutMs": {
+      "type": "integer",
+      "title": "API timeout (ms)",
+      "group": "Context",
+      "presentation": "slider",
+      "minimum": 5000,
+      "maximum": 120000,
+      "step": 5000,
+      "default": 30000,
+      "when": { "key": "backend", "equals": "api" }
+    },
+    "cliProgram": {
+      "type": "string",
+      "title": "CLI program",
+      "group": "Context",
+      "default": "claude",
+      "when": { "key": "backend", "equals": "cli" }
+    }
+  }
+}

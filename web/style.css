@@ -1,0 +1,337 @@
+/* AA GUI (All Agent GUI) web view.
+ * All theme-dependent colours come from --openidea-* variables injected by the
+ * IDE. The --preview-* fallbacks exist only so the page can be opened as a
+ * plain local file while developing; when the IDE injects its variables they
+ * win, and the page follows light/dark automatically.
+ */
+:root {
+  --pv-bg: #ffffff;
+  --pv-elevated: #f7f8fa;
+  --pv-hover: #eef1f5;
+  --pv-selected: #e4ecfb;
+  --pv-input: #fbfcfd;
+  --pv-fg: #1f2328;
+  --pv-strong: #0d1117;
+  --pv-muted: #6b7380;
+  --pv-border: #e2e6ec;
+  --pv-focus: #3574f0;
+  --pv-link: #3574f0;
+  --pv-accent: #3574f0;
+  --pv-on-accent: #ffffff;
+  --pv-danger: #d1443f;
+  --pv-warning: #b7791f;
+  --pv-success: #26845a;
+  --pv-info: #3574f0;
+  --pv-font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  --pv-font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}
+:root[data-theme="dark"] {
+  --pv-bg: #1b1d21;
+  --pv-elevated: #23262b;
+  --pv-hover: #2c3036;
+  --pv-selected: #2b3a55;
+  --pv-input: #202328;
+  --pv-fg: #d7dbe0;
+  --pv-strong: #f2f4f7;
+  --pv-muted: #8b929d;
+  --pv-border: #343941;
+  --pv-focus: #5b8ff9;
+  --pv-link: #6ea0ff;
+  --pv-accent: #4b83f0;
+  --pv-on-accent: #ffffff;
+  --pv-danger: #e5685f;
+  --pv-warning: #d6a343;
+  --pv-success: #4db183;
+  --pv-info: #6ea0ff;
+}
+
+:root {
+  --bg: var(--openidea-bg, var(--pv-bg));
+  --elevated: var(--openidea-bg-elevated, var(--pv-elevated));
+  --hover: var(--openidea-bg-hover, var(--pv-hover));
+  --selected: var(--openidea-bg-selected, var(--pv-selected));
+  --input: var(--openidea-bg-input, var(--pv-input));
+  --fg: var(--openidea-fg, var(--pv-fg));
+  --strong: var(--openidea-fg-strong, var(--pv-strong));
+  --muted: var(--openidea-fg-muted, var(--pv-muted));
+  --border: var(--openidea-border, var(--pv-border));
+  --focus-ring: var(--openidea-focus-ring, var(--pv-focus));
+  --link: var(--openidea-link, var(--pv-link));
+  --accent: var(--openidea-accent, var(--pv-accent));
+  --on-accent: var(--openidea-fg-on-accent, var(--pv-on-accent));
+  --danger: var(--openidea-danger, var(--pv-danger));
+  --warning: var(--openidea-warning, var(--pv-warning));
+  --success: var(--openidea-success, var(--pv-success));
+  --info: var(--openidea-info, var(--pv-info));
+  --font-ui: var(--openidea-font-ui, var(--pv-font-ui));
+  --font-mono: var(--openidea-font-mono, var(--pv-font-mono));
+  --font-size: var(--openidea-font-size, 13px);
+  --inset-w: var(--openidea-corner-inset-width, 0px);
+  --inset-h: var(--openidea-corner-inset-height, 0px);
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-ui);
+  font-size: var(--font-size);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+button, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+svg { display: block; }
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Custom title bar: header = "none" in plugin.toml, so leave room for the
+   IDE's options / hide buttons in the top-right corner. */
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: var(--inset-h, 0px);
+  padding: 6px 10px;
+  padding-right: var(--inset-w, 10px);
+  border-bottom: 1px solid var(--border);
+  background: var(--elevated);
+  flex: 0 0 auto;
+}
+.brand { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.brand-mark {
+  display: grid; place-items: center;
+  width: 22px; height: 22px; border-radius: 6px;
+  background: var(--accent); color: var(--on-accent);
+  flex: 0 0 auto;
+}
+.brand-name { font-weight: 650; color: var(--strong); letter-spacing: .01em; }
+.brand-tag {
+  font-size: 10px; line-height: 1;
+  padding: 3px 5px; border-radius: 4px;
+  color: var(--muted); border: 1px solid var(--border);
+  background: var(--bg);
+}
+.toolbar-actions { display: flex; gap: 2px; flex: 0 0 auto; }
+.icon-btn {
+  display: grid; place-items: center;
+  width: 24px; height: 24px; padding: 0;
+  border: 0; border-radius: 5px;
+  background: transparent; color: var(--muted);
+}
+.icon-btn:hover { background: var(--hover); color: var(--strong); }
+
+.session-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 10px; border-bottom: 1px solid var(--border);
+  flex: 0 0 auto; background: var(--bg);
+}
+.session-title {
+  font-size: 11px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.backend-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 10.5px; color: var(--muted);
+  padding: 2px 7px; border: 1px solid var(--border);
+  border-radius: 999px; background: var(--elevated);
+  white-space: nowrap;
+}
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.dot.busy { background: var(--warning); }
+.dot.error { background: var(--danger); }
+
+/* Messages */
+.messages {
+  flex: 1 1 auto; min-height: 0;
+  overflow-y: auto; overflow-x: hidden;
+  padding: 14px 10px 8px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.messages::-webkit-scrollbar { width: 8px; }
+.messages::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+.empty {
+  height: 100%; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 7px;
+  text-align: center; color: var(--muted); padding: 0 16px 24px;
+}
+.empty-glyph {
+  display: grid; place-items: center; width: 46px; height: 46px;
+  border-radius: 13px; margin-bottom: 4px;
+  color: var(--accent); background: var(--selected);
+}
+.empty-title { font-size: 13px; font-weight: 600; color: var(--strong); }
+.empty-sub { font-size: 11.5px; max-width: 260px; }
+.empty code, .bubble code.inline {
+  font-family: var(--font-mono); font-size: .92em;
+  padding: 1px 4px; border-radius: 4px;
+  background: var(--hover); color: var(--strong);
+}
+.empty-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 10px; }
+.shortcut {
+  font-size: 11px; padding: 4px 9px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--elevated); color: var(--fg);
+}
+.shortcut:hover { background: var(--hover); border-color: var(--focus-ring); }
+
+.msg { display: flex; gap: 8px; margin-bottom: 14px; align-items: flex-start; }
+.msg-avatar {
+  flex: 0 0 22px; width: 22px; height: 22px; border-radius: 6px;
+  display: grid; place-items: center; font-size: 10px; font-weight: 700;
+  background: var(--hover); color: var(--muted);
+}
+.msg.user .msg-avatar { background: var(--selected); color: var(--accent); }
+.msg.assistant .msg-avatar { background: var(--accent); color: var(--on-accent); }
+.msg-body { min-width: 0; flex: 1 1 auto; }
+.msg-meta {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 10.5px; color: var(--muted); margin: 0 0 4px;
+}
+.msg-meta .who { font-weight: 600; color: var(--strong); }
+.bubble {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: var(--elevated);
+  font-size: 12.5px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.msg.user .bubble { background: var(--selected); border-color: transparent; }
+.bubble p { margin: 0 0 7px; }
+.bubble p:last-child { margin-bottom: 0; }
+.bubble ul, .bubble ol { margin: 4px 0 7px; padding-left: 20px; }
+.bubble a { color: var(--link); }
+.bubble strong { color: var(--strong); }
+.bubble pre {
+  margin: 7px -4px; padding: 8px 9px; border-radius: 7px;
+  background: var(--bg); border: 1px solid var(--border);
+  overflow-x: auto; font-family: var(--font-mono); font-size: 11.5px;
+  line-height: 1.5;
+}
+.bubble pre code { font-family: inherit; }
+.bubble .cursor {
+  display: inline-block; width: 6px; height: 13px;
+  vertical-align: -2px; margin-left: 2px;
+  background: var(--accent); animation: blink 1s steps(2) infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+.bubble.error {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, var(--elevated));
+}
+.error-head { display: flex; align-items: center; gap: 6px; color: var(--danger); font-weight: 600; margin-bottom: 4px; }
+.error-actions { margin-top: 7px; display: flex; gap: 6px; }
+.link-btn {
+  border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+  font-size: 11px; padding: 3px 8px; border-radius: 5px;
+}
+.link-btn:hover { border-color: var(--focus-ring); }
+.chip-inline {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 10.5px; padding: 1px 6px; margin: 0 3px 3px 0;
+  border-radius: 4px; background: var(--hover); color: var(--muted);
+  font-family: var(--font-mono);
+}
+
+/* Composer */
+.composer-wrap {
+  flex: 0 0 auto; position: relative;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+.chips { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  max-width: 100%; font-size: 10.5px;
+  padding: 3px 6px 3px 7px; border-radius: 5px;
+  background: var(--selected); color: var(--fg);
+  border: 1px solid transparent; font-family: var(--font-mono);
+}
+.chip .chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip .chip-x {
+  border: 0; background: transparent; color: var(--muted);
+  padding: 0 1px; line-height: 1; font-size: 13px;
+}
+.chip .chip-x:hover { color: var(--danger); }
+
+.composer {
+  border: 1px solid var(--border); border-radius: 9px;
+  background: var(--input);
+  transition: border-color .12s;
+}
+.composer:focus-within { border-color: var(--focus-ring); }
+#input {
+  display: block; width: 100%; resize: none;
+  border: 0; outline: 0; background: transparent;
+  padding: 9px 10px 4px; max-height: 160px; overflow-y: auto;
+  font-size: 12.5px; line-height: 1.55;
+}
+#input::placeholder { color: var(--muted); }
+.composer-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 4px 6px 6px;
+}
+.action-group { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.action-group.right { justify-content: flex-end; }
+.ghost-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 0; border-radius: 5px; background: transparent;
+  color: var(--muted); font-size: 11px; padding: 3px 5px;
+}
+.ghost-btn:hover { background: var(--hover); color: var(--strong); }
+/* Tool windows are narrow: never let the keyboard hint push the send button
+   out of the composer. It reappears only when there is room. */
+.hint { display: none; font-size: 10px; color: var(--muted); white-space: nowrap; }
+@media (min-width: 560px) { .hint { display: inline; } }
+.action-group.right { flex-shrink: 0; }
+.send-btn, .stop-btn {
+  border: 0; border-radius: 6px; padding: 4px 12px;
+  font-size: 11.5px; font-weight: 600;
+  background: var(--accent); color: var(--on-accent);
+}
+.send-btn:hover { filter: brightness(1.08); }
+.send-btn:disabled { opacity: .45; cursor: default; }
+.stop-btn { background: var(--hover); color: var(--fg); border: 1px solid var(--border); }
+.status-line {
+  margin-top: 6px; font-size: 10.5px; color: var(--muted);
+  display: flex; align-items: center; gap: 5px;
+}
+
+/* Autocomplete popup for / commands, @ files and # providers */
+.suggestions {
+  position: absolute; left: 10px; right: 10px; bottom: calc(100% - 2px);
+  max-height: 210px; overflow-y: auto;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--elevated);
+  box-shadow: 0 8px 24px rgba(0,0,0,.16);
+  padding: 4px; z-index: 5;
+}
+.sugg-head {
+  font-size: 10px; color: var(--muted);
+  padding: 4px 7px 5px; text-transform: uppercase; letter-spacing: .05em;
+}
+.sugg-item {
+  display: flex; align-items: baseline; gap: 8px; width: 100%;
+  border: 0; border-radius: 5px; background: transparent;
+  padding: 5px 7px; text-align: left;
+}
+.sugg-item:hover, .sugg-item.active { background: var(--selected); }
+.sugg-key { font-family: var(--font-mono); font-size: 11.5px; color: var(--accent); flex: 0 0 auto; }
+.sugg-desc { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sugg-empty { padding: 8px; font-size: 11px; color: var(--muted); }

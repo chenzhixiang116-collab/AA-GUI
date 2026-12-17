@@ -1,0 +1,752 @@
+//! AA GUI (All Agent GUI) for OpenIDEA — control layer.
+//!
+//! The GUI itself is `web/index.html` (sandboxed iframe). This WASM component
+//! owns sessions, context assembly, backend dispatch and the JSON message
+//! protocol documented in the tech design. Verified against the Rust SDK
+//! `openidea-plugin` (API 1.23 / main 1.24):
+//!   register_plugin!(Main, views), Views::{render, handle},
+//!   host::post_view_message / refresh_view / reveal_view / storage::{get,set} /
+//!   start_agent_task / fetch_stream / setting_string /
+//!   open_settings / open_permissions / copy_to_clipboard / notify.
+
+use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::{
+    Context, Error, HttpRequest, Invocation, NewTask, NotificationLevel, Plugin, Position, Range,
+    TextEdit, host, register_plugin,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+const VIEW: &str = "chat";
+const STORAGE_KEY: &str = "cc-gui/sessions/v1";
+const MAX_MESSAGES: usize = 100;
+const MAX_FILE_CHARS: usize = 4000;
+const MAX_CONTEXT_FILES: usize = 16;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ChatMessage {
+    role: String,
+    text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Session {
+    id: String,
+    title: String,
+    messages: Vec<ChatMessage>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Store {
+    active: usize,
+    sessions: Vec<Session>,
+}
+
+#[derive(Default)]
+pub struct Main {
+    store: Store,
+    /// Best-effort UI snapshots keyed by (project root, view id). Instance
+    /// memory only — never host::storage, files or network.
+    snapshots: HashMap<(String, String), Value>,
+    streaming: bool,
+    cancel_requested: bool,
+}
+
+/* ------------------------------ helpers ------------------------------ */
+
+fn push(view: &str, msg: Value) -> Result<(), Error> {
+    host::post_view_message(view, &msg.to_string())
+}
+
+fn capability(err: &Error) -> Option<String> {
+    match err {
+        Error::Denied(c) => Some(c.clone()),
+        _ => None,
+    }
+}
+
+fn error_text(err: &Error) -> String {
+    match err {
+        Error::Denied(c) => format!("缺少能力 {c}，请授权后重试"),
+        Error::Stale => "文档已变更，请重试".into(),
+        Error::NotFound(m) => format!("未找到：{m}"),
+        Error::Invalid(m) => format!("参数无效：{m}"),
+        Error::Cancelled => "已取消".into(),
+        Error::Failed(m) => m.clone(),
+    }
+}
+
+fn report_error(view: &str, err: &Error) {
+    let _ = push(view, json!({
+        "op": "error",
+        "message": error_text(err),
+        "capability": capability(err)
+    }));
+}
+
+/// Only a tiny, non-sensitive, versioned snapshot is kept. Anything the page
+/// sends that isn't one of these keys is dropped, so no draft text or secret
+/// can end up in instance memory.
+fn sanitize_snapshot(value: &Value) -> Option<Value> {
+    if value.get("version")?.as_u64() != Some(1) {
+        return None;
+    }
+    let provider = value.get("provider").and_then(Value::as_str).unwrap_or("claude");
+    let backend = value.get("backend").and_then(Value::as_str).unwrap_or("agent");
+    let chips: Vec<Value> = value
+        .get("chips")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c.get("path").and_then(Value::as_str))
+                .take(MAX_CONTEXT_FILES)
+                .map(|p| json!({ "path": p }))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(json!({
+        "version": 1,
+        "provider": provider,
+        "backend": backend,
+        "chips": chips
+    }))
+}
+
+fn snapshot_key(view: &str, ctx: &Invocation) -> (String, String) {
+    let root = ctx
+        .project()
+        .and_then(|p| p.root().ok())
+        .unwrap_or_else(|| "no-project".into());
+    (root, view.to_owned())
+}
+
+fn project_files(ctx: &Invocation) -> Vec<String> {
+    ctx.project()
+        .and_then(|p| p.find_files("**/*", 200).ok())
+        .unwrap_or_default()
+}
+
+/// WIT positions are 0-based lines with UTF-16 columns.
+fn line_byte_offset(line: &str, column: u32) -> usize {
+    let target = column as usize;
+    let mut units = 0usize;
+    let mut bytes = 0usize;
+    for ch in line.chars() {
+        if units >= target {
+            break;
+        }
+        units += ch.len_utf16();
+        bytes += ch.len_utf8();
+    }
+    bytes
+}
+
+fn slice_range(text: &str, range: &Range) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut prefix = 0usize;
+    for line in lines.iter().take(range.start.line as usize) {
+        prefix += line.len() + 1;
+    }
+    let start_line = lines.get(range.start.line as usize).copied().unwrap_or("");
+    let end_line = lines.get(range.end.line as usize).copied().unwrap_or("");
+    let mut end_prefix = 0usize;
+    for line in lines.iter().take(range.end.line as usize) {
+        end_prefix += line.len() + 1;
+    }
+    let start = prefix + line_byte_offset(start_line, range.start.character);
+    let end = end_prefix + line_byte_offset(end_line, range.end.character);
+    text.get(start..end).unwrap_or("").to_string()
+}
+
+fn extract_delta(provider: &str, event: &Value) -> String {
+    if provider == "openai" {
+        event["choices"][0]["delta"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        if event.get("type").and_then(Value::as_str) == Some("content_block_delta") {
+            return event["delta"]["text"].as_str().unwrap_or("").to_string();
+        }
+        event["delta"]["text"].as_str().unwrap_or("").to_string()
+    }
+}
+
+fn setting_or(key: &str, default: &str) -> String {
+    host::setting_string(key).unwrap_or_else(|| default.to_string())
+}
+
+/* ------------------------------ plugin ------------------------------ */
+
+impl Main {
+    fn load(&mut self) {
+        if let Ok(Some(raw)) = host::storage::get(STORAGE_KEY) {
+            if let Ok(store) = serde_json::from_str::<Store>(&raw) {
+                self.store = store;
+            }
+        }
+        if self.store.sessions.is_empty() {
+            self.new_session();
+        }
+        if self.store.active >= self.store.sessions.len() {
+            self.store.active = 0;
+        }
+    }
+
+    fn persist(&self) {
+        if let Ok(raw) = serde_json::to_string(&self.store) {
+            let _ = host::storage::set(STORAGE_KEY, &raw);
+        }
+    }
+
+    fn new_session(&mut self) {
+        let id = format!("session-{}", self.store.sessions.len() + 1);
+        self.store.sessions.push(Session {
+            id: id.clone(),
+            title: "新会话".into(),
+            messages: Vec::new(),
+        });
+        self.store.active = self.store.sessions.len() - 1;
+        self.cancel_requested = false;
+    }
+
+    fn active(&self) -> &Session {
+        &self.store.sessions[self.store.active]
+    }
+
+    fn record(&mut self, role: &str, text: &str) {
+        let idx = self.store.active;
+        self.store.sessions[idx].messages.push(ChatMessage {
+            role: role.into(),
+            text: text.into(),
+        });
+        let len = self.store.sessions[idx].messages.len();
+        if len > MAX_MESSAGES {
+            self.store.sessions[idx].messages.drain(0..len - MAX_MESSAGES);
+        }
+        self.persist();
+    }
+
+    fn session_message(&self) -> Value {
+        let s = self.active();
+        json!({
+            "op": "session",
+            "sessionId": s.id,
+            "messages": s.messages
+        })
+    }
+
+    /// Build the prompt sent to the backend: the user's text plus the contents
+    /// of the @ referenced files, capped so a click can't blow the budget.
+    fn build_prompt(&self, text: &str, context: &[String], ctx: &Invocation) -> String {
+        let mut out = String::from(text);
+        let project = ctx.project();
+        let max = host::setting_number("maxContextFiles")
+            .map(|n| (n as usize).clamp(1, MAX_CONTEXT_FILES))
+            .unwrap_or(6);
+        for path in context.iter().take(max) {
+            let body = project
+                .as_ref()
+                .and_then(|p| p.read_file(path).ok())
+                .unwrap_or_default();
+            if body.is_empty() {
+                continue;
+            }
+            let mut body = body;
+            let mut end = MAX_FILE_CHARS.min(body.len());
+            while end > 0 && !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            body.truncate(end);
+            out.push_str(&format!("\n\n--- {path} ---\n{body}\n"));
+        }
+        out
+    }
+
+    /// Route A: derive a native Agent task. The host opens it unsent in the
+    /// Agents window with the prompt prefilled; permissions, worktrees and
+    /// Diff are entirely the IDE's.
+    fn route_agent(&self, view: &str, provider: &str, prompt: &str) -> Result<(), Error> {
+        match host::start_agent_task(&NewTask {
+            provider: provider.into(),
+            prompt: prompt.into(),
+            fork: None,
+        }) {
+            Ok(task_id) => {
+                host::notify(
+                    NotificationLevel::Info,
+                    "AA GUI",
+                    &format!("已创建 Agent 任务 {task_id}，请在 Agents 窗口审阅后发送"),
+                );
+                push(view, json!({ "op": "done", "sessionId": task_id }))?;
+                push(view, json!({ "op": "status", "text": "任务已在 Agents 窗口打开（未发送）" }))
+            }
+            Err(err) => {
+                if capability(&err).as_deref() == Some("agents") {
+                    // Graceful degradation: the page shows an actionable
+                    // error with a "去授权" button; never crash the instance.
+                    let _ = host::copy_to_clipboard(prompt);
+                }
+                report_error(view, &err);
+                Ok(())
+            }
+        }
+    }
+
+    /// Route B: HTTPS API with SSE streaming (fetch_stream, API 1.19).
+    /// The key never reaches this process: {{secret:...}} is expanded by the
+    /// host on the way out.
+    fn route_api(&mut self, view: &str, provider: &str, prompt: &str) -> Result<(), Error> {
+        let (url, secret, header, body) = if provider == "openai" {
+            (
+                "https://api.openai.com/v1/chat/completions",
+                "openai-key",
+                "authorization",
+                json!({
+                    "model": setting_or("model", "gpt-4o-mini"),
+                    "stream": true,
+                    "messages": [{"role": "user", "content": prompt}]
+                }),
+            )
+        } else {
+            (
+                "https://api.anthropic.com/v1/messages",
+                "anthropic-key",
+                "x-api-key",
+                json!({
+                    "model": setting_or("model", "claude-sonnet-4-5"),
+                    "max_tokens": 2048,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": prompt}]
+                }),
+            )
+        };
+        if !host::secret_is_set(secret) {
+            report_error(view, &Error::Denied("secrets".into()));
+            return Ok(());
+        }
+        let mut req = HttpRequest::post(url, serde_json::to_vec(&body).unwrap_or_default());
+        req.headers = vec![
+            ("content-type".into(), "application/json".into()),
+            (header.into(), format!("{{{{secret:{secret}}}}}")),
+            ("anthropic-version".into(), "2023-06-01".into()),
+        ];
+        req.timeout_ms = Some(30_000);
+        let mut events = host::fetch_stream(&req)?.events();
+        let mut reply = String::new();
+        self.cancel_requested = false;
+        while let Some(event) = events.next(10_000)? {
+            if self.cancel_requested {
+                break;
+            }
+            if event.data == "[DONE]" {
+                break;
+            }
+            let value: Value = serde_json::from_str(&event.data).unwrap_or_default();
+            let text = extract_delta(provider, &value);
+            if !text.is_empty() {
+                reply.push_str(&text);
+                push(view, json!({ "op": "delta", "text": text }))?;
+            }
+        }
+        if !reply.is_empty() {
+            self.record("assistant", &reply);
+        }
+        push(view, json!({ "op": "done" }))
+    }
+
+    fn send(&mut self, view: &str, m: &Value, ctx: &Invocation) -> Result<(), Error> {
+        if self.streaming {
+            push(view, json!({ "op": "error", "message": "正在生成中，请先停止" }))?;
+            return Ok(());
+        }
+        let text = m["text"].as_str().unwrap_or("").trim().to_string();
+        if text.is_empty() {
+            push(view, json!({ "op": "error", "message": "请输入内容" }))?;
+            return Ok(());
+        }
+        let context: Vec<String> = m["context"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c["path"].as_str().map(str::to_string))
+                    .take(MAX_CONTEXT_FILES)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let provider = m["provider"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| setting_or("provider", "claude"));
+        let backend = m["backend"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| setting_or("backend", "agent"));
+        let prompt = self.build_prompt(&text, &context, ctx);
+        self.record("user", &text);
+        self.streaming = true;
+        self.cancel_requested = false;
+        let result = match backend.as_str() {
+            "api" => self.route_api(view, &provider, &prompt),
+            "cli" => push(view, json!({
+                "op": "error",
+                "message": "路线 C（本机 CLI）尚未实现，请在设置中切换后端"
+            })),
+            _ => self.route_agent(view, &provider, &prompt),
+        };
+        self.streaming = false;
+        if let Err(err) = result {
+            report_error(view, &err);
+        }
+        Ok(())
+    }
+
+    fn ask_selection(&self, view: &str, ctx: &Invocation) -> Result<(), Error> {
+        let editor = ctx.editor().ok_or("当前没有打开的编辑器")?;
+        let doc = editor.document()?;
+        let selections = editor.selections()?;
+        let picked = selections.iter().find(|r| {
+            r.start.line != r.end.line || r.start.character != r.end.character
+        });
+        let text = picked.map(|r| slice_range(&doc.text, r)).unwrap_or_default();
+        let prompt = if text.is_empty() {
+            "请解释当前文件的作用".to_string()
+        } else {
+            format!("请解释以下代码：\n```\n{text}\n```")
+        };
+        let path = editor.path();
+        push(view, json!({ "op": "prompt", "text": prompt }))?;
+        push(view, json!({
+            "op": "context",
+            "files": project_files(ctx),
+            "chips": [{ "path": path }]
+        }))
+    }
+
+    fn insert_file(&self, view: &str, m: &Value, ctx: &Invocation) -> Result<(), Error> {
+        let path = m["path"].as_str().unwrap_or("").to_string();
+        if path.is_empty() {
+            return Ok(());
+        }
+        let exists = ctx
+            .project()
+            .and_then(|p| p.read_file(&path).ok())
+            .is_some();
+        if !exists {
+            push(view, json!({ "op": "status", "text": format!("{path} 无法读取") }))?;
+            return Ok(());
+        }
+        push(view, json!({
+            "op": "context",
+            "files": project_files(ctx),
+            "chips": [{ "path": path }]
+        }))
+    }
+
+    /// Apply AI-suggested edits into the focused editor (editor.write).
+    fn apply_edit(&self, view: &str, m: &Value, ctx: &Invocation) -> Result<(), Error> {
+        let editor = ctx.editor().ok_or("当前没有打开的编辑器")?;
+        let doc = editor.document()?;
+        let edits: Vec<TextEdit> = m["edits"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        Some(TextEdit {
+                            range: Range::new(
+                                Position::new(
+                                    e["startLine"].as_u64().unwrap_or(0) as u32,
+                                    e["startCharacter"].as_u64().unwrap_or(0) as u32,
+                                ),
+                                Position::new(
+                                    e["endLine"].as_u64().unwrap_or(0) as u32,
+                                    e["endCharacter"].as_u64().unwrap_or(0) as u32,
+                                ),
+                            ),
+                            text: e["text"].as_str().unwrap_or("").to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if edits.is_empty() {
+            return Ok(());
+        }
+        editor.apply_edits(doc.version, &edits)?;
+        push(view, json!({ "op": "status", "text": "改动已应用到编辑器" }))
+    }
+
+    /* ---------------------- settings page actions ---------------------- */
+
+    /// Settings pages are owned by the IDE: `host::setting` reads the user's
+    /// value (or the schema default) as JSON, but a plugin never writes them.
+    fn provider_rows(&self) -> Vec<Value> {
+        host::setting("providers")
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    /// "Test provider": report what is configured and whether credentials are
+    /// available, without sending anything over the network.
+    fn test_provider(&self) {
+        let rows = self.provider_rows();
+        let active: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r["enabled"].as_bool().unwrap_or(true))
+            .collect();
+        let cli_login = host::setting_bool("useCliLogin").unwrap_or(false);
+        let secret_ready =
+            host::secret_is_set("anthropic-key") || host::secret_is_set("openai-key") || cli_login;
+        if active.is_empty() {
+            host::notify(
+                NotificationLevel::Warning,
+                "AA GUI",
+                "没有启用的供应商：请在「设置 › 插件 › AA GUI › Providers」里添加一行",
+            );
+            return;
+        }
+        let name = active[0]["name"].as_str().unwrap_or("未命名");
+        let kind = active[0]["kind"].as_str().unwrap_or("claude-code");
+        host::notify(
+            NotificationLevel::Info,
+            "AA GUI",
+            &format!(
+                "供应商 {name}（{kind}）配置已加载，共 {} 条启用；凭据{}",
+                active.len(),
+                if secret_ready { "已就绪" } else { "未配置，请在设置页添加 API Key 或启用 CLI 登录信息" }
+            ),
+        );
+    }
+
+    /// "Export": copy the configured rows as pretty JSON to the clipboard.
+    fn export_providers(&self) {
+        let rows = self.provider_rows();
+        let text = serde_json::to_string_pretty(&json!({ "providers": rows }))
+            .unwrap_or_else(|_| "{\"providers\":[]}".into());
+        if host::copy_to_clipboard(&text).is_ok() {
+            host::notify(
+                NotificationLevel::Info,
+                "AA GUI",
+                &format!("已复制 {} 条供应商配置到剪贴板", rows.len()),
+            );
+        } else {
+            host::notify(
+                NotificationLevel::Warning,
+                "AA GUI",
+                "复制失败：需要 clipboard 能力，请在插件权限页授权",
+            );
+        }
+    }
+
+    /// "Import": read JSON from the clipboard, validate it, then point at the
+    /// settings table. The IDE owns settings, so the plugin cannot write them.
+    fn import_providers(&self) {
+        let text = host::read_clipboard()
+            .ok()
+            .and_then(|c| c.text)
+            .unwrap_or_default();
+        let rows = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v["providers"]
+                    .as_array()
+                    .or_else(|| v.as_array())
+                    .cloned()
+            })
+            .unwrap_or_default();
+        let _ = host::open_settings(Some("providers"));
+        if rows.is_empty() {
+            host::notify(
+                NotificationLevel::Warning,
+                "AA GUI",
+                "剪贴板里没有可识别的供应商 JSON；请先复制由 Export 生成的 {\"providers\":[...]}",
+            );
+        } else {
+            host::notify(
+                NotificationLevel::Info,
+                "AA GUI",
+                &format!(
+                    "已读取 {} 条供应商；设置值由 IDE 管理，请在 Providers 表格中手动添加对应行",
+                    rows.len()
+                ),
+            );
+        }
+    }
+}
+
+impl Plugin for Main {
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        self.load();
+        Ok(())
+    }
+
+    fn deactivate(&mut self) {
+        self.persist();
+    }
+
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        _arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        match id {
+            "ask" => {
+                host::reveal_view(VIEW)?;
+                self.ask_selection(VIEW, ctx)?;
+                Ok(None)
+            }
+            "focus" => {
+                host::reveal_view(VIEW)?;
+                push(VIEW, json!({ "op": "focus-input" }))?;
+                Ok(None)
+            }
+            "new-session" => {
+                self.new_session();
+                self.persist();
+                push(VIEW, self.session_message())?;
+                Ok(None)
+            }
+            "test-provider" => {
+                self.test_provider();
+                Ok(None)
+            }
+            "import-providers" => {
+                self.import_providers();
+                Ok(None)
+            }
+            "export-providers" => {
+                self.export_providers();
+                Ok(None)
+            }
+            _ => Err(Error::NotFound(format!("command {id}"))),
+        }
+    }
+}
+
+impl Views for Main {
+    fn render(
+        &mut self,
+        _view: &str,
+        _viewport: Option<Viewport>,
+        _ctx: &Invocation,
+    ) -> Result<View, Error> {
+        // web = "web/index.html" renders the tool window; this is only the
+        // declarative fallback/status surface of the view-provider export.
+        Ok(View::message("AA GUI — 由网页视图渲染"))
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        let ViewEvent::Message(text) = event else {
+            return Ok(());
+        };
+        let Ok(m) = serde_json::from_str::<Value>(&text) else {
+            return Ok(());
+        };
+        let key = snapshot_key(view, ctx);
+        match m["op"].as_str() {
+            Some("ready") => {
+                if let Some(state) = self.snapshots.get(&key) {
+                    push(view, json!({ "op": "restore", "state": state }))?;
+                }
+                push(view, self.session_message())?;
+                push(view, json!({ "op": "context", "files": project_files(ctx) }))?;
+            }
+            Some("state") => {
+                if let Some(state) = m.get("state").and_then(sanitize_snapshot) {
+                    self.snapshots.insert(key, state);
+                }
+            }
+            Some("send") => self.send(view, &m, ctx)?,
+            Some("cancel") => {
+                self.cancel_requested = true;
+                self.streaming = false;
+                push(view, json!({ "op": "done" }))?;
+            }
+            Some("new-session") => {
+                self.new_session();
+                self.persist();
+                push(view, self.session_message())?;
+            }
+            Some("insert-file") => self.insert_file(view, &m, ctx)?,
+            Some("ask-selection") => {
+                if let Err(err) = self.ask_selection(view, ctx) {
+                    report_error(view, &err);
+                }
+            }
+            Some("apply-edit") => {
+                if let Err(err) = self.apply_edit(view, &m, ctx) {
+                    report_error(view, &err);
+                }
+            }
+            Some("open-settings") => {
+                let _ = host::open_settings(Some("providers"));
+            }
+            Some("open-permissions") => {
+                let _ = host::open_permissions();
+            }
+            // "open-diff", "pty-*", ... are handled by the IDE's page protocol.
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+register_plugin!(Main, views);
+
+/* ------------------------------ unit tests ------------------------------ */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_is_versioned_and_cannot_carry_drafts() {
+        let incoming = json!({
+            "version": 1,
+            "provider": "codex",
+            "backend": "api",
+            "chips": [{"path": "src/lib.rs"}, {"path": "Cargo.toml"}],
+            "draft": "a half written secret",
+            "apiKey": "sk-should-not-be-kept"
+        });
+        let clean = sanitize_snapshot(&incoming).unwrap();
+        assert_eq!(clean["version"], 1);
+        assert_eq!(clean["provider"], "codex");
+        assert_eq!(clean["chips"].as_array().unwrap().len(), 2);
+        assert!(clean.get("draft").is_none());
+        assert!(clean.get("apiKey").is_none());
+        assert!(sanitize_snapshot(&json!({ "version": 2, "chips": [] })).is_none());
+    }
+
+    #[test]
+    fn range_slicing_respects_utf16_columns() {
+        let text = "alpha\nβ中国\nomega";
+        // line 1: "β中国" — β is 1 UTF-16 unit, 中/国 1 each.
+        let r = Range::new(Position::new(1, 1), Position::new(1, 3));
+        assert_eq!(slice_range(text, &r), "中国");
+        let all = Range::new(Position::new(0, 0), Position::new(2, 5));
+        assert_eq!(slice_range(text, &all), text);
+    }
+
+    #[test]
+    fn stream_delta_extracts_both_provider_shapes() {
+        let anthropic = json!({ "type": "content_block_delta", "delta": { "text": "hi" } });
+        let openai = json!({ "choices": [{ "delta": { "content": "yo" } }] });
+        assert_eq!(extract_delta("claude", &anthropic), "hi");
+        assert_eq!(extract_delta("openai", &openai), "yo");
+    }
+
+    #[test]
+    fn protocol_values_are_serialisable() {
+        let msg = json!({
+            "op": "delta",
+            "text": "增量 token",
+            "sessionId": "s1"
+        });
+        let s = msg.to_string();
+        assert!(serde_json::from_str::<Value>(&s).is_ok());
+    }
+}

@@ -1,0 +1,130 @@
+id = "chenzhixiang666.aa-gui"
+name = "AA GUI"
+version = "0.1.0"
+description = "All Agent GUI — 在 OpenIDEA 右侧工具窗口统一与 Claude Code / Codex / OpenAI 兼容模型对话，支持 @ 文件引用、供应商与模型配置、原生 Agent 派生与流式 API。交互设计借鉴开源 CC GUI（zhukunpenglinyutong/jetbrains-cc-gui，MIT），基于 OpenIDEA 官方 SDK 以 WebAssembly 组件重新实现。"
+license = "MIT"
+homepage = "https://github.com/chenzhixiang666/AA-GUI"
+categories = ["ai", "tools"]
+icon = "icons/icon.svg"
+icon-dark = "icons/icon_dark.svg"
+# ^1.21 is the real floor for this package: start_agent_task is API 1.21,
+# [capabilities] reasons and fetch_stream are 1.19, header="none" is 1.3.
+# ^1.7 (as in the original tech doc) cannot declare reasons or agents.
+engines.openidea = "^1.21"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:chat"]
+
+[capabilities]
+required = ["project.read", "editor.read", "storage"]
+optional = [
+  "agents",
+  "net:api.anthropic.com",
+  "net:api.openai.com",
+  "secrets",
+  "clipboard",
+  "editor.write",
+  "process:claude",
+  "process:codex",
+]
+
+[capabilities.reasons]
+"project.read" = "Resolve @ file references and read project files for context."
+"editor.read" = "Read the focused editor's selection for the Ask Selected Code command."
+"storage" = "Keep chat sessions and history across restarts and idle reclaims."
+"agents" = "Turn a chat message into a native Agent task so permissions, Diff and worktrees are reused."
+"net:api.anthropic.com" = "Send messages to the Anthropic API and receive streamed replies."
+"net:api.openai.com" = "Send messages to the OpenAI API and receive streamed replies."
+"secrets" = "Store the API key in the OS keychain; the plugin never reads it back."
+"clipboard" = "Copy a prompt when the Agent capability was refused."
+"editor.write" = "Apply AI-suggested edits into the focused editor."
+"process:claude" = "Reuse the locally signed-in Claude Code CLI."
+"process:codex" = "Reuse the locally signed-in Codex CLI."
+
+[[contributes.views]]
+id = "chat"
+title = "AA GUI"
+icon = "icons/chat.svg"
+location = "right"
+web = "web/index.html"
+header = "none"
+
+[[contributes.commands]]
+id = "ask"
+title = "AA GUI: Ask Selected Code"
+category = "AA GUI"
+when = "editorFocus"
+
+[[contributes.commands]]
+id = "focus"
+title = "AA GUI: Focus Chat Input"
+category = "AA GUI"
+
+[[contributes.commands]]
+id = "new-session"
+title = "AA GUI: New Session"
+category = "AA GUI"
+
+[[contributes.commands]]
+id = "test-provider"
+title = "AA GUI: Test Provider"
+category = "AA GUI"
+
+[[contributes.commands]]
+id = "import-providers"
+title = "AA GUI: Import Providers"
+category = "AA GUI"
+
+[[contributes.commands]]
+id = "export-providers"
+title = "AA GUI: Export Providers"
+category = "AA GUI"
+
+[[contributes.keymaps]]
+command = "ask"
+key = "Ctrl+Alt+L"
+mac = "Meta+Alt+L"
+
+[[contributes.keymaps]]
+command = "focus"
+key = "Ctrl+Alt+G"
+mac = "Meta+Alt+G"
+
+[[contributes.secrets]]
+name = "anthropic-key"
+label = "Anthropic API Key"
+description = "Only used to call the Anthropic API."
+
+[[contributes.secrets]]
+name = "openai-key"
+label = "OpenAI API Key"
+description = "Only used to call the OpenAI API."
+
+[contributes.settings]
+title = "AA GUI"
+
+[[contributes.settings.pages]]
+id = "general"
+title = "General"
+schema = "settings/general.json"
+
+[[contributes.settings.pages]]
+id = "providers"
+title = "Providers"
+schema = "settings/providers.json"
+
+[[contributes.settings.pages]]
+id = "models"
+title = "Models"
+schema = "settings/models.json"
+
+[[contributes.settings.pages.actions]]
+title = "Test provider"
+command = "test-provider"
+
+[[contributes.settings.pages.actions]]
+title = "Import"
+command = "import-providers"
+
+[[contributes.settings.pages.actions]]
+title = "Export"
+command = "export-providers"

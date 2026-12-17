@@ -1,0 +1,32 @@
+{
+  "properties": {
+    "providers": {
+      "type": "array",
+      "title": "Providers",
+      "group": "Supplier management",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "title": "Name", "default": "Claude Code" },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "enum": ["claude-code", "codex", "cli", "openai-compatible"],
+            "default": "claude-code"
+          },
+          "baseUrl": { "type": "string", "title": "Base URL", "default": "" },
+          "model": { "type": "string", "title": "Model", "default": "claude-sonnet-4-5" },
+          "enabled": { "type": "boolean", "title": "Enabled", "default": true },
+          "useLocalSettings": { "type": "boolean", "title": "Use local settings.json", "default": false }
+        }
+      },
+      "default": []
+    },
+    "useCliLogin": {
+      "type": "boolean",
+      "title": "Use CLI login credentials",
+      "group": "Credentials",
+      "default": false
+    }
+  }
+}

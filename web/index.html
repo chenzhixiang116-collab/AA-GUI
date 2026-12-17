@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AA GUI</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="toolbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 3v-4.6A7.5 7.5 0 0 1 8.5 4h4A7.5 7.5 0 0 1 20 11.5Z"/>
+          <path d="M9 10h6M9 13.5h3.5"/>
+        </svg>
+      </span>
+      <span class="brand-name">AA GUI</span>
+      <span class="brand-tag" id="mode-tag">IDE</span>
+    </div>
+    <div class="toolbar-actions">
+      <button class="icon-btn" id="btn-new" title="新建会话" aria-label="新建会话">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-settings" title="插件设置" aria-label="插件设置">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.98 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.62 15a1.7 1.7 0 0 0-1.56-1.03H3v-4h.08A1.7 1.7 0 0 0 4.6 8.98a1.7 1.7 0 0 0-.34-1.87l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.62a1.7 1.7 0 0 0 1.03-1.56V3h4v.08A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.38 9a1.7 1.7 0 0 0 1.56 1.03H21v4h-.08A1.7 1.7 0 0 0 19.4 15Z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="session-bar">
+    <span class="session-title" id="session-name">新会话</span>
+    <span class="backend-pill" id="backend-pill"><i class="dot"></i><span id="backend-label">Native Agent</span></span>
+  </div>
+
+  <main class="messages" id="messages" aria-live="polite">
+    <div class="empty" id="empty">
+      <div class="empty-glyph">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 3v-4.6A7.5 7.5 0 0 1 8.5 4h4A7.5 7.5 0 0 1 20 11.5Z"/><path d="M9 10h6M9 13.5h3.5"/></svg>
+      </div>
+      <div class="empty-title">从一段代码、一个问题开始</div>
+      <div class="empty-sub">输入 <code>/</code> 调出命令、<code>@</code> 引用文件、<code>#</code> 切换引擎</div>
+      <div class="empty-shortcuts">
+        <button class="shortcut" data-prompt="解释当前选中的代码">解释选中代码</button>
+        <button class="shortcut" data-prompt="为这段代码写单元测试">写单元测试</button>
+        <button class="shortcut" data-prompt="找出潜在的性能问题">性能审查</button>
+      </div>
+    </div>
+  </main>
+
+  <div class="composer-wrap">
+    <div class="suggestions" id="suggestions" hidden></div>
+
+    <div class="chips" id="chips" hidden></div>
+
+    <div class="composer">
+      <textarea id="input" rows="1" spellcheck="false"
+        placeholder="问点什么…   / 命令   @ 文件   # 引擎"></textarea>
+      <div class="composer-actions">
+        <div class="action-group">
+          <button class="ghost-btn" id="btn-selection" title="插入当前编辑器选区">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/><path d="M8 12h8"/></svg>
+            选区
+          </button>
+          <button class="ghost-btn" id="btn-diff" title="打开 Diff 预览">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M8 7l-4 5 4 5M16 7l4 5-4 5"/></svg>
+            Diff
+          </button>
+        </div>
+        <div class="action-group right">
+          <span class="hint" id="hint">Enter 发送 · Shift+Enter 换行</span>
+          <button class="send-btn" id="btn-send" title="发送">发送</button>
+          <button class="stop-btn" id="btn-cancel" title="停止" hidden>停止</button>
+        </div>
+      </div>
+    </div>
+    <div class="status-line" id="status-line" hidden></div>
+  </div>
+
+</div>
+<script src="./app.js"></script>
+</body>
+</html>
