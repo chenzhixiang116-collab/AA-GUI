@@ -582,3 +582,78 @@ fn bare_command_text_gets_a_format_repair_round() {
     assert!(ops.iter().any(|m| m["op"] == "done"));
     assert!(!ops.iter().any(|m| m["op"] == "error"), "{ops:?}");
 }
+
+#[test]
+fn follow_up_messages_carry_the_chat_history_in_coding_mode() {
+    // The IDE failure: "我刚刚让 ai 写了一个方法，后面让他撤回，他竟然没有
+    // 上下文" — the model answered "我们的对话上下文里没有记录". Both routes
+    // must send the stored turns, not just the current message.
+    let mock = install("deepseek-v4-flash", true);
+    let round = std::cell::Cell::new(0u32);
+    mock.on_fetch(move |req| {
+        let body: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["stream"], false);
+        let msgs = body["messages"].as_array().unwrap();
+        let n = round.get();
+        round.set(n + 1);
+        match n {
+            0 => {
+                assert_eq!(msgs.len(), 1, "first turn has no history");
+                assert_eq!(msgs[0]["content"], "给 A.java 加一个方法");
+                Ok(json_answer("已在 A.java 里加了一个测试方法。"))
+            }
+            1 => {
+                assert_eq!(msgs.len(), 3, "user → assistant → new user: {msgs:?}");
+                assert_eq!(msgs[0]["role"], "user");
+                assert_eq!(msgs[0]["content"], "给 A.java 加一个方法");
+                assert_eq!(msgs[1]["role"], "assistant");
+                assert!(msgs[1]["content"].as_str().unwrap().contains("已在 A.java 里加了一个测试方法"));
+                assert_eq!(msgs[2]["role"], "user");
+                assert_eq!(msgs[2]["content"], "这个方法不要了 还原一下");
+                Ok(json_answer("已把 A.java 里新加的方法去掉了。"))
+            }
+            _ => panic!("unexpected extra round: {msgs:?}"),
+        }
+    });
+
+    let mut main = Main::default();
+    main.activate(&Context::default()).unwrap();
+    send(&mut main, &mock, "给 A.java 加一个方法");
+    send(&mut main, &mock, "这个方法不要了 还原一下");
+
+    assert_eq!(mock.requests().len(), 2);
+    let ops = view_ops(&mock);
+    assert!(deltas(&ops).contains("已把 A.java 里新加的方法去掉了"), "{ops:?}");
+    assert_eq!(ops.iter().filter(|m| m["op"] == "done").count(), 2);
+    assert!(!ops.iter().any(|m| m["op"] == "error"), "{ops:?}");
+}
+
+#[test]
+fn chat_mode_also_sends_the_previous_turns() {
+    let mock = install("deepseek-v4-flash", true);
+    let round = std::cell::Cell::new(0u32);
+    mock.on_fetch(move |req| {
+        let body: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        let n = round.get();
+        round.set(n + 1);
+        if n == 1 {
+            assert_eq!(msgs.len(), 3, "chat history is sent on the second turn: {msgs:?}");
+            assert_eq!(msgs[0]["content"], "第一句");
+            assert_eq!(msgs[1]["content"], "pong!");
+            assert_eq!(msgs[2]["content"], "第二句");
+        }
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream; charset=utf-8".into())],
+            body: sse_body(),
+        })
+    });
+
+    let mut main = Main::default();
+    main.activate(&Context::default()).unwrap();
+    send_chat(&mut main, &mock, "第一句");
+    send_chat(&mut main, &mock, "第二句");
+    assert_eq!(mock.requests().len(), 2);
+    assert!(!view_ops(&mock).iter().any(|m| m["op"] == "error"));
+}

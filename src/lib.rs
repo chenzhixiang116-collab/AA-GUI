@@ -715,7 +715,8 @@ read src/main/java/com/example/CommonController.java\n\
 2. write 是整文件覆盖：必须输出修改后的完整文件内容，不能写「其余不变」或省略号。\n\
 3. 一次回复可以放多个 aa-gui 代码块，会按顺序执行；执行结果会在下一条消息里返回给你。\n\
 4. 拿到工具结果后继续，直到完成用户的任务；完成后不要再输出 aa-gui 代码块，直接用中文总结改了哪些文件、做了什么。\n\
-5. 不能运行终端命令、构建或测试，不要声称已经运行过。"
+5. 不能运行终端命令、构建或测试，不要声称已经运行过。\n\
+6. 会话历史会一起发给你，用户可能引用之前的操作（例如「撤回」「还原一下」「刚才那个方法不要了」）。这类请求要先根据历史弄清改了哪个文件，再用 read 查看当前内容，然后 write 回不含该改动的完整文件，不要说「上下文里没有记录」。"
     )
 }
 
@@ -906,6 +907,64 @@ fn execute_tool(ctx: &Invocation, root: &str, call: &ToolCall) -> Result<ToolOut
             }
         }
     }
+}
+
+/* ------------------------- conversation history ------------------------- */
+
+/// Turns are capped so a long chat cannot blow the request budget or the 5 s
+/// host task. Consecutive same-role turns are merged: both Anthropic and
+/// OpenAI require alternating roles starting with `user`.
+const MAX_HISTORY_TURNS: usize = 24;
+const MAX_HISTORY_TURN_CHARS: usize = 6_000;
+
+fn append_turn(turns: &mut Vec<(String, String)>, role: &str, text: &str) {
+    let mut text = text.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    if text.chars().count() > MAX_HISTORY_TURN_CHARS {
+        text = text.chars().take(MAX_HISTORY_TURN_CHARS).collect();
+    }
+    if let Some(last) = turns.last_mut() {
+        if last.0 == role {
+            last.1.push_str("\n\n");
+            last.1.push_str(&text);
+            let over = last.1.chars().count().saturating_sub(MAX_HISTORY_TURN_CHARS * 2);
+            if over > 0 {
+                last.1 = last.1.chars().skip(over).collect();
+            }
+            return;
+        }
+    }
+    turns.push((role.to_string(), text));
+}
+
+/// The messages sent to the model: the stored chat history plus the current
+/// prompt. `send` records the user text before dispatch, so that final stored
+/// user turn is replaced by `prompt` (which also carries @ referenced files).
+/// Without this, every message starts a brand-new conversation and the model
+/// cannot answer "撤回刚才那个改动" — the exact failure seen in the IDE.
+fn conversation_messages(history: &[ChatMessage], prompt: &str) -> Vec<Value> {
+    let mut end = history.len();
+    if history.last().is_some_and(|m| m.role == "user") {
+        end -= 1;
+    }
+    let mut turns: Vec<(String, String)> = Vec::new();
+    for m in history.iter().take(end) {
+        let role = if m.role == "assistant" { "assistant" } else { "user" };
+        append_turn(&mut turns, role, &m.text);
+    }
+    append_turn(&mut turns, "user", prompt);
+    if turns.len() > MAX_HISTORY_TURNS {
+        turns.drain(0..turns.len() - MAX_HISTORY_TURNS);
+    }
+    while turns.first().is_some_and(|t| t.0 == "assistant") {
+        turns.remove(0);
+    }
+    turns
+        .into_iter()
+        .map(|(role, content)| json!({ "role": role, "content": content }))
+        .collect()
 }
 
 /* ------------------------------ plugin ------------------------------ */
@@ -1162,18 +1221,21 @@ impl Main {
         let url = ep.url.clone();
         let custom_base = ep.custom_base.clone();
         let api_timeout = ep.api_timeout;
+        // Chat mode is a conversation too: without the stored history the
+        // model has no idea what "还原一下" refers to.
+        let messages = conversation_messages(&self.active().messages, prompt);
         let body = if provider == "openai" {
             json!({
                 "model": model,
                 "stream": true,
-                "messages": [{"role": "user", "content": prompt}]
+                "messages": messages
             })
         } else {
             json!({
                 "model": model,
                 "max_tokens": 2048,
                 "stream": true,
-                "messages": [{"role": "user", "content": prompt}]
+                "messages": messages
             })
         };
         if !host::secret_is_set(&ep.secret) {
@@ -1326,7 +1388,9 @@ impl Main {
         let root = ctx.project().and_then(|p| p.root().ok()).unwrap_or_default();
         let files: Vec<String> = project_files(ctx).iter().map(|p| relativize(&root, p)).collect();
         let system = coding_system_prompt(&root, &files);
-        let mut messages: Vec<Value> = vec![json!({ "role": "user", "content": prompt })];
+        // Seed the tool loop with the chat history: follow-ups like "撤回" /
+        // "还原一下" must see what was asked and what AA GUI did last turn.
+        let mut messages = conversation_messages(&self.active().messages, prompt);
         let _ = host::log(
             LogLevel::Info,
             &format!("route_coding: provider={provider} model={model} url={url}"),
@@ -2307,6 +2371,45 @@ mod tests {
         assert!(prompt.contains("示例"), "shows a concrete fence example");
         assert!(prompt.contains("```aa-gui"), "example uses the aa-gui language tag");
         assert!(prompt.contains("不要用普通代码块"), "warns about untagged fences");
+    }
+
+    #[test]
+    fn conversation_messages_carry_history_and_start_with_user() {
+        let history = vec![
+            ChatMessage { role: "user".into(), text: "给 A.java 加个方法".into() },
+            ChatMessage { role: "assistant".into(), text: "已加好。".into() },
+            ChatMessage { role: "user".into(), text: "这个方法不要了 还原一下".into() },
+        ];
+        // The last stored user turn is replaced by the current prompt.
+        let msgs = conversation_messages(&history, "这个方法不要了 还原一下（@ A.java）");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "给 A.java 加个方法");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "已加好。");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"], "这个方法不要了 还原一下（@ A.java）");
+
+        // Fresh chat: exactly one user turn.
+        assert_eq!(conversation_messages(&[], "你好"), vec![json!({ "role": "user", "content": "你好" })]);
+        // Consecutive same-role turns merge; a leading assistant turn is dropped.
+        let odd = vec![
+            ChatMessage { role: "assistant".into(), text: "孤儿回复".into() },
+            ChatMessage { role: "user".into(), text: "一".into() },
+            ChatMessage { role: "user".into(), text: "二".into() },
+        ];
+        let msgs = conversation_messages(&odd, "三");
+        assert_eq!(msgs.len(), 1, "lead-in assistant dropped, user turns merged: {msgs:?}");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "一\n\n三");
+        // A long chat is capped.
+        let long: Vec<ChatMessage> = (0..80)
+            .map(|i| ChatMessage { role: if i % 2 == 0 { "user" } else { "assistant" }.into(), text: format!("t{i}") })
+            .collect();
+        let capped = conversation_messages(&long, "现在");
+        assert!(capped.len() <= MAX_HISTORY_TURNS && capped.len() >= MAX_HISTORY_TURNS - 1, "capped: {}", capped.len());
+        assert_eq!(capped[0]["role"], "user");
+        assert_eq!(capped.last().unwrap()["content"], "现在");
     }
 
     #[test]
