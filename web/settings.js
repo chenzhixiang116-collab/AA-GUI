@@ -32,6 +32,19 @@
     { v: 'anthropic-key', t: 'anthropic-key（系统钥匙串）' },
     { v: 'openai-key', t: 'openai-key（系统钥匙串）' }
   ];
+  var AUTH_MODES = [
+    { v: '', t: '自动（自定义 Base URL 用 Bearer）' },
+    { v: 'x-api-key', t: 'x-api-key' },
+    { v: 'bearer', t: 'Authorization: Bearer' }
+  ];
+  // Claude Code settings.json env keys for model aliases, in display order.
+  var MODEL_MAP_FIELDS = [
+    { field: 'fable', env: 'ANTHROPIC_DEFAULT_FABLE_MODEL', label: 'Fable 默认模型' },
+    { field: 'sonnet', env: 'ANTHROPIC_DEFAULT_SONNET_MODEL', label: 'Sonnet 默认模型' },
+    { field: 'opus', env: 'ANTHROPIC_DEFAULT_OPUS_MODEL', label: 'Opus 默认模型' },
+    { field: 'haiku', env: 'ANTHROPIC_DEFAULT_HAIKU_MODEL', label: 'Haiku 默认模型' },
+    { field: 'reasoning', env: 'ANTHROPIC_REASONING_MODEL', label: '推理模型' }
+  ];
   var ICONS = {
     edit: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>',
     del: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
@@ -60,6 +73,15 @@
     };
   }
 
+  function normalizeModelMap(mm) {
+    var out = { fable: '', sonnet: '', opus: '', haiku: '', reasoning: '' };
+    if (!mm || typeof mm !== 'object') return out;
+    MODEL_MAP_FIELDS.forEach(function (f) {
+      if (typeof mm[f.field] === 'string') out[f.field] = mm[f.field].slice(0, 120);
+    });
+    return out;
+  }
+
   function normalize(raw) {
     var c = defaultConfig();
     if (!raw || typeof raw !== 'object') return c;
@@ -75,6 +97,8 @@
         group: String(p.group || 'claude-code'),
         baseUrl: String(p.baseUrl || ''),
         model: String(p.model || ''),
+        authMode: String(p.authMode || ''),
+        modelMap: normalizeModelMap(p.modelMap),
         secretName: String(p.secretName || ''),
         keyHint: String(p.keyHint || ''),
         note: String(p.note || ''),
@@ -104,6 +128,156 @@
     var box = $(page === 'models' ? 'models-status' : 'settings-status');
     box.hidden = !text;
     box.textContent = text || '';
+  }
+
+  /* --------------------- Claude settings.json support --------------------- */
+
+  function isEnvKey(k) { return /^ANTHROPIC_|^CLAUDE_CODE_/.test(k); }
+
+  /** Returns the env block of a Claude Code settings.json ({"env":{...}}) or a
+   * bare env object ({"ANTHROPIC_...":"..."}); null when it is neither. */
+  function claudeEnvOf(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    if (obj.env && typeof obj.env === 'object' && !Array.isArray(obj.env)) {
+      if (Object.keys(obj.env).some(isEnvKey)) return obj.env;
+    }
+    var keys = Object.keys(obj);
+    if (keys.length && keys.every(isEnvKey)) return obj;
+    return null;
+  }
+
+  function maskKey(token) {
+    var t = String(token || '');
+    if (!t) return '';
+    if (t.length <= 8) return '••••';
+    return t.slice(0, 3) + '…' + t.slice(-4);
+  }
+
+  function hostOf(url) {
+    var m = /^https?:\/\/([^/:]+)/i.exec(String(url || '').trim());
+    return m ? m[1] : '';
+  }
+
+  /** Map a Claude Code config (object or JSON text) to a provider, custom model
+   * entries and a raw token. The token is returned separately so the caller can
+   * send it straight to the OS keychain — it is never written into cfg. */
+  function parseClaudeConfig(raw) {
+    var obj = raw;
+    if (typeof raw === 'string') {
+      try { obj = JSON.parse(raw); } catch (e) { return null; }
+    }
+    var env = claudeEnvOf(obj);
+    if (!env) return null;
+    var str = function (k) { return typeof env[k] === 'string' ? env[k].trim() : ''; };
+    var baseUrl = str('ANTHROPIC_BASE_URL').slice(0, 300);
+    var modelMap = normalizeModelMap(null);
+    MODEL_MAP_FIELDS.forEach(function (f) { modelMap[f.field] = str(f.env).slice(0, 120); });
+    var explicitModel = str('ANTHROPIC_MODEL').slice(0, 120);
+    var model = explicitModel || modelMap.sonnet || modelMap.opus || modelMap.haiku || modelMap.reasoning || modelMap.fable || '';
+    var token = str('ANTHROPIC_AUTH_TOKEN') || str('ANTHROPIC_API_KEY');
+    // The textarea we generate shows {{secret:anthropic-key}} instead of the key.
+    if (/^\{\{secret:[^}]+\}\}$/.test(token)) token = '';
+    var host = hostOf(baseUrl);
+    var provider = {
+      id: uid('p'),
+      name: host ? 'Claude 配置 · ' + host : 'Claude 官方配置',
+      kind: 'claude-code',
+      group: 'claude-code',
+      baseUrl: baseUrl,
+      model: model,
+      authMode: baseUrl ? 'bearer' : '',
+      modelMap: modelMap,
+      secretName: token || baseUrl ? 'anthropic-key' : '',
+      keyHint: maskKey(token),
+      note: 'Claude settings.json',
+      enabled: true
+    };
+    var models = [];
+    if (explicitModel) {
+      models.push({ id: uid('m'), name: '主模型（ANTHROPIC_MODEL）', provider: 'claude', modelId: explicitModel, contextWindow: 200000, isDefault: true });
+    }
+    var mainField = explicitModel ? '' : (modelMap.sonnet ? 'sonnet' : (modelMap.opus ? 'opus' : (modelMap.haiku ? 'haiku' : (modelMap.reasoning ? 'reasoning' : (modelMap.fable ? 'fable' : '')))));
+    // Put the default mapping first so the deduped entry keeps its label
+    // (e.g. Sonnet 默认模型 wins over Fable 默认模型 when both point at the
+    // same model ID).
+    var ordered = MODEL_MAP_FIELDS.slice().sort(function (a, b) {
+      return (a.field === mainField ? 0 : 1) - (b.field === mainField ? 0 : 1);
+    });
+    ordered.forEach(function (f) {
+      var id = modelMap[f.field];
+      if (!id) return;
+      var isDefault = f.field === mainField;
+      var dup = models.filter(function (x) { return x.modelId === id; })[0];
+      if (dup) { if (isDefault) dup.isDefault = true; return; }
+      models.push({
+        id: uid('m'), name: f.label, provider: 'claude', modelId: id,
+        contextWindow: 200000, isDefault: isDefault
+      });
+    });
+    return { provider: provider, token: token, models: models };
+  }
+
+  /** Render a provider back into the Claude settings.json shape shown in the
+   * 「配置 JSON」 box. The token is never echoed: only its placeholder. */
+  function claudeConfigOf(p) {
+    var env = {};
+    env.ANTHROPIC_AUTH_TOKEN = '{{secret:' + (p.secretName || 'anthropic-key') + '}}';
+    if (p.baseUrl) env.ANTHROPIC_BASE_URL = p.baseUrl;
+    var mm = normalizeModelMap(p.modelMap);
+    if (mm.haiku) env.ANTHROPIC_DEFAULT_HAIKU_MODEL = mm.haiku;
+    if (mm.sonnet) env.ANTHROPIC_DEFAULT_SONNET_MODEL = mm.sonnet;
+    if (mm.opus) env.ANTHROPIC_DEFAULT_OPUS_MODEL = mm.opus;
+    if (mm.fable) env.ANTHROPIC_DEFAULT_FABLE_MODEL = mm.fable;
+    if (mm.reasoning) env.ANTHROPIC_REASONING_MODEL = mm.reasoning;
+    if (p.model && p.model !== mm.sonnet) env.ANTHROPIC_MODEL = p.model;
+    env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+    return { env: env };
+  }
+
+  /** Import parsed JSON: a Claude settings.json becomes a provider + model
+   * mappings (and its token goes to the keychain); anything else is treated as
+   * an AA GUI export. Returns the detected format. */
+  function applyImportParsed(parsed) {
+    var claude = parseClaudeConfig(parsed);
+    if (claude) {
+      var p = claude.provider;
+      var existing = cfg.providers.filter(function (x) { return x.baseUrl === p.baseUrl && x.kind === p.kind; })[0];
+      if (existing) {
+        p.id = existing.id;
+        p.name = existing.name;
+        if (!p.secretName) { p.secretName = existing.secretName; p.keyHint = existing.keyHint; }
+        cfg.providers = cfg.providers.map(function (x) { return x.id === p.id ? p : x; });
+      } else {
+        cfg.providers.push(p);
+      }
+      cfg.activeId = p.id;
+      claude.models.forEach(function (m) {
+        var dup = cfg.models.filter(function (x) { return x.modelId === m.modelId; })[0];
+        if (dup) {
+          if (m.isDefault) { cfg.models.forEach(function (x) { x.isDefault = false; }); dup.isDefault = true; }
+          return;
+        }
+        if (m.isDefault) cfg.models.forEach(function (x) { x.isDefault = false; });
+        cfg.models.push(m);
+      });
+      if (claude.token) post({ op: 'store-secret', name: p.secretName || 'anthropic-key', value: claude.token });
+      render(); save();
+      note('已识别 Claude 配置：供应商「' + p.name + '」，' + claude.models.length + ' 个模型映射，已设为当前供应商' +
+        (claude.token ? '；API Key 已请求写入系统钥匙串' : '（未包含令牌）'));
+      return 'claude';
+    }
+    cfg = normalize(parsed && parsed.settings ? parsed.settings : parsed);
+    render(); save();
+    note('已导入 ' + cfg.providers.length + ' 个供应商、' + cfg.models.length + ' 个模型');
+    return 'aagui';
+  }
+
+  function applyImportText(text) {
+    var raw = String(text || '').trim();
+    if (!raw) { note('剪贴板里没有文本'); return; }
+    var parsed;
+    try { parsed = JSON.parse(raw); } catch (e) { note('剪贴板内容不是合法 JSON'); return; }
+    applyImportParsed(parsed);
   }
 
   /* ------------------------------ rendering ------------------------------ */
@@ -141,7 +315,8 @@
       var meta = [];
       if (p.baseUrl) meta.push(esc(p.baseUrl));
       if (p.keyHint) meta.push('<span class="mono">' + esc(p.keyHint) + '</span>');
-      if (p.model) meta.push('<span class="mono">' + esc(p.model) + '</span>');
+      var shownModel = p.model || (p.modelMap && p.modelMap.sonnet) || '';
+      if (shownModel) meta.push('<span class="mono">' + esc(shownModel) + '</span>');
       if (p.note) meta.push(esc(p.note));
       card.innerHTML =
         '<span class="pc-drag">⠿</span>' +
@@ -242,38 +417,118 @@
   function openProviderModal(p) {
     var editing = !!p;
     var d = p || { id: uid('p'), name: '', kind: tab === 'cli' ? 'cli' : (tab === 'codex' ? 'codex' : 'claude-code'),
-      group: tab, baseUrl: '', model: '', secretName: '', keyHint: '', note: '', enabled: true };
+      group: tab, baseUrl: '', model: '', secretName: '', keyHint: '', note: '', enabled: true,
+      authMode: '', modelMap: normalizeModelMap(null) };
+    var mm = normalizeModelMap(d.modelMap);
+    var pendingToken = '';
+    var initialJson = JSON.stringify(claudeConfigOf(d), null, 2);
+    var maps = '<div class="form-section-title">模型映射（写入 JSON 的 env）</div><div class="form-grid">' +
+      MODEL_MAP_FIELDS.map(function (f) {
+        return '<div class="form-row"><label for="f-map-' + f.field + '">' + esc(f.label) + '</label>' +
+          '<input id="f-map-' + f.field + '" type="text" value="' + esc(mm[f.field]) +
+          '" placeholder="' + esc(f.env) + '"></div>';
+      }).join('') + '</div>';
     var body =
       field('名称', 'f-name', d.name, { placeholder: '例如：Claude Code / DeepSeek' }) +
       selectField('类型', 'f-kind', d.kind, KINDS) +
       selectField('分类', 'f-group', d.group, [
         { v: 'claude-code', t: 'Claude Code' }, { v: 'codex', t: 'Codex' }, { v: 'cli', t: 'CLI' }
       ]) +
-      field('Base URL（可选）', 'f-base', d.baseUrl, { placeholder: 'https://api.example.com' }) +
-      field('模型 ID（可选）', 'f-model', d.model, { placeholder: 'claude-sonnet-4-5' }) +
+      field('请求地址（API Base URL，可选）', 'f-base', d.baseUrl, { placeholder: 'https://api.anthropic.com' }) +
+      '<div class="form-hint">自定义网关（如内网地址）需在 IDE 原生设置 › AA GUI › General 的「API Base URL」填入同一主机并批准，插件才有权访问该主机。</div>' +
+      field('主模型 ID（可选）', 'f-model', d.model, { placeholder: 'claude-sonnet-4-5' }) +
+      maps +
       selectField('API 密钥', 'f-secret', d.secretName, SECRETS) +
       field('密钥提示（仅展示片段，不存明文）', 'f-hint', d.keyHint, { placeholder: 'sk-xxxxxxxx…' }) +
+      selectField('鉴权方式', 'f-auth', d.authMode || '', AUTH_MODES) +
       field('备注', 'f-note', d.note, { placeholder: 'cc-switch' }) +
       '<label class="form-check"><input type="checkbox" id="f-enabled"' + (d.enabled ? ' checked' : '') + '>启用此供应商</label>' +
-      '<div class="form-hint">API Key 由 IDE 的系统钥匙串保管（设置 › 插件 › 密钥），这里只记录密钥名称；插件自身从不读回密钥。</div>';
+      '<div class="form-hint">API Key 由 IDE 的系统钥匙串保管（设置 › 插件 › 密钥），这里只记录密钥名称；插件自身从不读回密钥。</div>' +
+      '<details class="json-details" id="f-json-details"><summary>配置 JSON（Claude settings.json）</summary>' +
+        '<div class="form-hint">可直接粘贴 Claude Code 的 settings.json：点「从 JSON 应用」把 env 映射到上方字段，' +
+        '或直接点「保存」（会优先采用这份 JSON）。令牌只写入系统钥匙串，不会出现在这里或插件存储中。</div>' +
+        '<textarea id="f-json" rows="7" class="code-area" spellcheck="false"></textarea>' +
+        '<div class="json-actions">' +
+          '<button class="outline-btn" type="button" id="f-json-format">格式化</button>' +
+          '<button class="outline-btn" type="button" id="f-json-apply">从 JSON 应用</button>' +
+          '<span class="form-hint" id="f-json-msg"></span>' +
+        '</div>' +
+      '</details>';
     showModal(editing ? '编辑供应商' : '添加供应商', body, [
       { label: '取消', onClick: closeModal },
       { label: '测试', onClick: function () { post({ op: 'test-provider', id: d.id }); note('已请求测试供应商，结果见状态提示'); } },
-      { label: '保存', primary: true, onClick: function () {
-        var item = {
-          id: d.id, name: val('f-name') || '未命名供应商', kind: val('f-kind'), group: val('f-group'),
-          baseUrl: val('f-base'), model: val('f-model'), secretName: val('f-secret'),
-          keyHint: val('f-hint'), note: val('f-note'), enabled: $('f-enabled').checked
-        };
-        if (editing) {
-          cfg.providers = cfg.providers.map(function (x) { return x.id === d.id ? item : x; });
-        } else {
-          cfg.providers.push(item);
-        }
-        if (cfg.activeId === d.id && !item.enabled) cfg.activeId = null;
-        closeModal(); render(); save(); note('已保存供应商：' + item.name);
-      } }
+      { label: '保存', primary: true, onClick: function () { saveProviderModal(d, editing, initialJson, pendingTokenSetter()); } }
     ]);
+    $('f-json').value = initialJson;
+    $('f-json-format').onclick = function () {
+      try {
+        $('f-json').value = JSON.stringify(JSON.parse($('f-json').value), null, 2);
+        $('f-json-msg').textContent = '';
+      } catch (e) { $('f-json-msg').textContent = '不是合法 JSON'; }
+    };
+    $('f-json-apply').onclick = function () {
+      var res;
+      try { res = parseClaudeConfig(JSON.parse($('f-json').value)); } catch (e) {
+        $('f-json-msg').textContent = '不是合法 JSON'; return;
+      }
+      if (!res) { $('f-json-msg').textContent = '不是 Claude 配置（需要 env.ANTHROPIC_*）'; return; }
+      fillFromClaude(res);
+      if (res.token) pendingTokenSetter().set(res.token);
+      $('f-json-msg').textContent = '已识别：' + res.models.length + ' 个模型映射' +
+        (res.token ? '，令牌将在保存时写入钥匙串' : '');
+    };
+    function pendingTokenSetter() {
+      var box = { token: pendingToken, set: function (v) { pendingToken = v; box.token = v; } };
+      return box;
+    }
+    function fillFromClaude(res) {
+      var cp = res.provider;
+      $('f-base').value = cp.baseUrl;
+      $('f-model').value = cp.model;
+      MODEL_MAP_FIELDS.forEach(function (f) { $('f-map-' + f.field).value = cp.modelMap[f.field]; });
+      $('f-secret').value = cp.secretName || '';
+      $('f-auth').value = cp.authMode || '';
+      if (res.token) $('f-hint').value = cp.keyHint;
+      if (!val('f-name')) $('f-name').value = cp.name;
+    }
+  }
+
+  function saveProviderModal(d, editing, initialJson, tokenBox) {
+    // If the JSON box was edited (or pasted) and not applied yet, use it.
+    try {
+      var rawJson = $('f-json').value.trim();
+      if (rawJson && rawJson !== initialJson.trim()) {
+        var res = parseClaudeConfig(JSON.parse(rawJson));
+        if (res) {
+          var cp = res.provider;
+          $('f-base').value = cp.baseUrl;
+          $('f-model').value = cp.model;
+          MODEL_MAP_FIELDS.forEach(function (f) { $('f-map-' + f.field).value = cp.modelMap[f.field]; });
+          $('f-secret').value = cp.secretName || '';
+          $('f-auth').value = cp.authMode || '';
+          if (res.token) $('f-hint').value = cp.keyHint;
+          if (!val('f-name')) $('f-name').value = cp.name;
+          if (res.token) tokenBox.set(res.token);
+        }
+      }
+    } catch (e) { /* not JSON: keep the manual fields */ }
+    var map = normalizeModelMap(null);
+    MODEL_MAP_FIELDS.forEach(function (f) { map[f.field] = val('f-map-' + f.field); });
+    var item = {
+      id: d.id, name: val('f-name') || '未命名供应商', kind: val('f-kind'), group: val('f-group'),
+      baseUrl: val('f-base'), model: val('f-model'), secretName: val('f-secret'),
+      authMode: val('f-auth'), modelMap: map,
+      keyHint: val('f-hint'), note: val('f-note'), enabled: $('f-enabled').checked
+    };
+    if (editing) {
+      cfg.providers = cfg.providers.map(function (x) { return x.id === d.id ? item : x; });
+    } else {
+      cfg.providers.push(item);
+    }
+    if (cfg.activeId === d.id && !item.enabled) cfg.activeId = null;
+    if (item.secretName && tokenBox.token) post({ op: 'store-secret', name: item.secretName, value: tokenBox.token });
+    closeModal(); render(); save();
+    note('已保存供应商：' + item.name + (tokenBox.token ? '；API Key 已请求写入系统钥匙串' : ''));
   }
 
   function openModelModal(m) {
@@ -311,18 +566,21 @@
   }
 
   function openImportModal() {
-    var body = '<div class="form-hint">粘贴导出的配置 JSON，或从系统剪贴板读取（需 clipboard 授权）。</div>' +
+    var body = '<div class="form-hint">支持两种格式：AA GUI 导出的配置 JSON，或直接粘贴 Claude Code 的 settings.json ' +
+      '（<code>{"env":{"ANTHROPIC_AUTH_TOKEN":"…","ANTHROPIC_BASE_URL":"…","ANTHROPIC_DEFAULT_SONNET_MODEL":"…"}}</code>）。' +
+      '识别到 Claude 配置时会创建/更新供应商、写入模型映射并设为当前供应商；令牌只写入系统钥匙串，不进入插件存储。</div>' +
       '<div class="form-row"><label for="f-import">配置 JSON</label>' +
-      '<textarea id="f-import" rows="7" style="width:100%;padding:7px 8px;font-size:11px;border:1px solid var(--border);border-radius:6px;background:var(--input);color:var(--fg);font-family:var(--font-mono)"></textarea></div>';
+      '<textarea id="f-import" rows="8" class="code-area" spellcheck="false" placeholder=\'{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-…","ANTHROPIC_BASE_URL":"https://api.example.com","ANTHROPIC_DEFAULT_SONNET_MODEL":"…"}}\'></textarea></div>';
     showModal('导入配置', body, [
       { label: '取消', onClick: closeModal },
       { label: '从剪贴板读取', onClick: function () { post({ op: 'import-settings' }); closeModal(); } },
       { label: '导入文本', primary: true, onClick: function () {
-        var raw = val('f-import');
+        var raw = $('f-import').value.trim();
+        if (!raw) { note('请先粘贴 JSON'); return; }
         var parsed;
         try { parsed = JSON.parse(raw); } catch (e) { note('导入失败：不是合法 JSON'); return; }
-        cfg = normalize(parsed.settings || parsed);
-        closeModal(); render(); save(); note('已导入 ' + cfg.providers.length + ' 个供应商、' + cfg.models.length + ' 个模型');
+        closeModal();
+        applyImportParsed(parsed);
       } }
     ]);
   }
@@ -395,6 +653,10 @@
       case 'settings-saved':
         note(m.message || '配置已保存');
         break;
+      case 'clipboard-json':
+        if ($('settings-view').hidden) return;
+        applyImportText(m.text || '');
+        break;
       case 'status':
         if (!m.text) return;
         if ($('settings-view').hidden) return;
@@ -438,6 +700,9 @@
     close: close,
     isOpen: function () { return !$('settings-view').hidden; },
     onMessage: onMessage,
-    config: function () { return cfg; }
+    config: function () { return cfg; },
+    // Pure helpers exposed for the dev/test page; no side effects.
+    parseClaudeConfig: parseClaudeConfig,
+    claudeConfigOf: claudeConfigOf
   };
 })();

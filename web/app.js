@@ -76,7 +76,7 @@
         { id: 'p-deepseek', name: 'DeepSeek', kind: 'openai-compatible', group: 'claude-code', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', secretName: '', keyHint: '', note: 'cc-switch', enabled: true },
         { id: 'p-momi', name: '小米momi', kind: 'openai-compatible', group: 'claude-code', baseUrl: '', model: '', secretName: '', keyHint: '', note: '', enabled: true },
         { id: 'p-zhipu', name: 'Zhipu GLM', kind: 'openai-compatible', group: 'claude-code', baseUrl: 'https://open.bigmodel.cn', model: 'glm-4.6', secretName: '', keyHint: '', note: 'cc-switch', enabled: true },
-        { id: 'p-company', name: '公司专业账号', kind: 'openai-compatible', group: 'claude-code', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5', secretName: 'anthropic-key', keyHint: 'sk-xuDRMkE1XQ0ndcu…', note: 'cc-switch', enabled: true }
+        { id: 'p-company', name: '公司专业账号', kind: 'claude-code', group: 'claude-code', baseUrl: 'https://gateway.example.com', model: 'deepseek-v4-pro', authMode: 'bearer', modelMap: { fable: 'deepseek-v4-pro', sonnet: 'deepseek-v4-pro', opus: 'deepseek-flash', haiku: 'deepseek-v4-flash', reasoning: 'deepseek-v4-pro' }, secretName: 'anthropic-key', keyHint: 'sk-xuDRMkE1XQ0ndcu…', note: 'Claude settings.json', enabled: true }
       ],
       models: [
         { id: 'm-1', name: 'Claude Sonnet 4.5', provider: 'claude', modelId: 'claude-sonnet-4-5', contextWindow: 200000, isDefault: true },
@@ -138,6 +138,9 @@
             break;
           case 'import-settings':
             later(function () { emit({ op: 'status', text: '预览模式：剪贴板不可用，请用「导入文本」粘贴 JSON' }); }, 40);
+            break;
+          case 'store-secret':
+            later(function () { emit({ op: 'status', text: '预览模式：密钥不会写入系统钥匙串（真实环境由插件写入 anthropic-key）' }); }, 40);
             break;
           case 'test-provider':
             later(function () { emit({ op: 'status', text: '预览模式：供应商测试由 Rust 层走 fetch_stream 执行' }); }, 40);

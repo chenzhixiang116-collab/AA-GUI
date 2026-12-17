@@ -56,5 +56,10 @@
   "Send messages to the OpenAI API and receive streamed replies.": "调用 OpenAI API 发送消息并接收流式回复。",
   "Store the API key in the OS keychain; the plugin never reads it back.": "把 API Key 存入系统钥匙串，插件自身不会读回它。",
   "Copy a prompt when the Agent capability was refused.": "Agent 能力被拒绝时，把提示词复制到剪贴板。",
-  "Apply AI-suggested edits into the focused editor.": "把 AI 建议的改动应用到当前编辑器。"
+  "Apply AI-suggested edits into the focused editor.": "把 AI 建议的改动应用到当前编辑器。",
+  "Optional. Approve this host here to let the API backend call it; a provider's own Base URL must use the same host. Leave empty for the official Anthropic / OpenAI endpoints.": "可选。在设置中应用此地址并批准后，API 后端可访问该主机；供应商自己的 Base URL 必须使用同一主机。留空则使用 Anthropic / OpenAI 官方端点。",
+  "API Base URL (custom gateway)": "API Base URL（自定义网关）",
+  "Call the API gateway host the user approved in the API Base URL setting over HTTPS.": "通过 HTTPS 调用用户在 API Base URL 设置中批准过的网关主机。",
+  "Call the API gateway host the user approved in the API Base URL setting over plain HTTP.": "通过明文 HTTP 调用用户在 API Base URL 设置中批准过的网关主机。",
+  "Read a pasted Claude settings.json or AA GUI config JSON from the clipboard when the user asks to import.": "在用户请求导入时从剪贴板读取粘贴的 Claude settings.json 或 AA GUI 配置 JSON。"
 }

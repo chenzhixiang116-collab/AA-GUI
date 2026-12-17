@@ -211,13 +211,35 @@ fn sanitize_settings(raw: &Value) -> Value {
                     } else {
                         String::new()
                     };
+                    let auth = field_str(p, "authMode", 20);
+                    let auth = if matches!(auth.as_str(), "x-api-key" | "bearer") {
+                        auth
+                    } else {
+                        String::new()
+                    };
+                    let base = field_str(p, "baseUrl", 300);
+                    let base = if base.starts_with("https://") || base.starts_with("http://") {
+                        base
+                    } else {
+                        String::new()
+                    };
+                    let map = &p["modelMap"];
+                    let model_map = json!({
+                        "fable": field_str(map, "fable", 120),
+                        "sonnet": field_str(map, "sonnet", 120),
+                        "opus": field_str(map, "opus", 120),
+                        "haiku": field_str(map, "haiku", 120),
+                        "reasoning": field_str(map, "reasoning", 120)
+                    });
                     json!({
                         "id": field_str(p, "id", 64),
                         "name": field_str(p, "name", 80),
                         "kind": kind,
                         "group": group,
-                        "baseUrl": field_str(p, "baseUrl", 300),
+                        "baseUrl": base,
                         "model": field_str(p, "model", 120),
+                        "authMode": auth,
+                        "modelMap": model_map,
                         "secretName": secret,
                         "keyHint": field_str(p, "keyHint", 80),
                         "note": field_str(p, "note", 120),
@@ -286,6 +308,21 @@ fn api_provider_of(p: &Value) -> &str {
     match p["kind"].as_str().unwrap_or("claude-code") {
         "codex" | "openai-compatible" => "openai",
         _ => "claude",
+    }
+}
+
+/// Join a user-supplied base URL (ANTHROPIC_BASE_URL / OPENAI_BASE_URL style
+/// prefix) with the API path. Tolerates a trailing slash and a leading `/v1`.
+fn join_base(base: &str, path: &str) -> String {
+    let b = base.trim().trim_end_matches('/');
+    if b.ends_with(path) {
+        return b.to_string();
+    }
+    let suffix = path.strip_prefix("/v1").unwrap_or(path);
+    if b.ends_with("/v1") {
+        format!("{b}{suffix}")
+    } else {
+        format!("{b}{path}")
     }
 }
 
@@ -428,8 +465,7 @@ impl Main {
     /// host on the way out.
     fn route_api(&mut self, view: &str, provider: &str, prompt: &str) -> Result<(), Error> {
         // A provider enabled in the custom settings panel wins over the
-        // IDE-owned setting for model and secret name. baseUrl is display-only:
-        // net: capabilities only allow the two declared hosts.
+        // IDE-owned setting for model, base URL and secret name.
         let cfg = self.settings();
         let active = active_provider(&cfg);
         let model = active
@@ -451,39 +487,91 @@ impl Main {
             .unwrap_or_else(|| {
                 (if provider == "openai" { "openai-key" } else { "anthropic-key" }).to_string()
             });
-        let (url, body) = if provider == "openai" {
-            (
-                "https://api.openai.com/v1/chat/completions",
-                json!({
-                    "model": model,
-                    "stream": true,
-                    "messages": [{"role": "user", "content": prompt}]
-                }),
-            )
-        } else {
-            (
-                "https://api.anthropic.com/v1/messages",
-                json!({
-                    "model": model,
-                    "max_tokens": 2048,
-                    "stream": true,
-                    "messages": [{"role": "user", "content": prompt}]
-                }),
-            )
+        // A custom gateway base URL: the active provider's Base URL first, then
+        // the API Base URL setting. net:setting:apiBaseUrl /
+        // net.http:setting:apiBaseUrl only grant the host the user approved in
+        // Settings; anything else comes back as Denied and is reported below.
+        let custom_base = active
+            .as_ref()
+            .and_then(|p| p["baseUrl"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                host::setting_string("apiBaseUrl")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let path = if provider == "openai" { "/v1/chat/completions" } else { "/v1/messages" };
+        let url = match &custom_base {
+            Some(base) => join_base(base, path),
+            None => {
+                if provider == "openai" {
+                    "https://api.openai.com/v1/chat/completions".to_string()
+                } else {
+                    "https://api.anthropic.com/v1/messages".to_string()
+                }
+            }
         };
-        let header = if secret == "openai-key" { "authorization" } else { "x-api-key" };
+        let body = if provider == "openai" {
+            json!({
+                "model": model,
+                "stream": true,
+                "messages": [{"role": "user", "content": prompt}]
+            })
+        } else {
+            json!({
+                "model": model,
+                "max_tokens": 2048,
+                "stream": true,
+                "messages": [{"role": "user", "content": prompt}]
+            })
+        };
+        // Claude Code sends ANTHROPIC_AUTH_TOKEN as `Authorization: Bearer`.
+        // A custom gateway keeps that behaviour by default; authMode can pin
+        // x-api-key or bearer explicitly for a provider.
+        let auth_mode = active.as_ref().and_then(|p| p["authMode"].as_str()).unwrap_or("");
+        let bearer = match auth_mode {
+            "bearer" => true,
+            "x-api-key" => false,
+            _ => provider != "openai" && custom_base.is_some(),
+        };
+        let use_auth_header = provider == "openai" || bearer;
+        let header_name = if use_auth_header { "authorization" } else { "x-api-key" };
+        let header_value = if use_auth_header {
+            format!("Bearer {{{{secret:{secret}}}}}")
+        } else {
+            format!("{{{{secret:{secret}}}}}")
+        };
         if !host::secret_is_set(&secret) {
             report_error(view, &Error::Denied("secrets".into()));
             return Ok(());
         }
-        let mut req = HttpRequest::post(url, serde_json::to_vec(&body).unwrap_or_default());
+        let mut req = HttpRequest::post(&url, serde_json::to_vec(&body).unwrap_or_default());
         req.headers = vec![
             ("content-type".into(), "application/json".into()),
-            (header.into(), format!("{{{{secret:{secret}}}}}")),
+            (header_name.into(), header_value),
             ("anthropic-version".into(), "2023-06-01".into()),
         ];
-        req.timeout_ms = Some(30_000);
-        let mut events = host::fetch_stream(&req)?.events();
+        req.timeout_ms = Some(
+            host::setting_number("apiTimeoutMs")
+                .unwrap_or(30_000.0) as u32
+        );
+        let mut events = match host::fetch_stream(&req) {
+            Ok(res) => res.events(),
+            Err(err) if capability(&err).is_some() && custom_base.is_some() => {
+                let _ = push(view, json!({
+                    "op": "error",
+                    "capability": capability(&err),
+                    "message": format!(
+                        "自定义请求地址 {url} 未获授权（{}）。请在 设置 › 插件 › AA GUI › General 的 API Base URL 中填写同一地址并批准主机授权；授权后该主机的所有端口都可用。",
+                        error_text(&err)
+                    )
+                }));
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         let mut reply = String::new();
         self.cancel_requested = false;
         while let Some(event) = events.next(10_000)? {
@@ -722,7 +810,7 @@ impl Main {
             host::notify(
                 NotificationLevel::Warning,
                 "AA GUI",
-                "剪贴板里没有可识别的供应商 JSON；请先复制由 Export 生成的 {\"providers\":[...]}",
+                "剪贴板里没有可识别的供应商 JSON；若是 Claude settings.json（env 配置），请在 AA GUI 设置面板的「导入」里粘贴",
             );
         } else {
             host::notify(
@@ -869,26 +957,44 @@ impl Views for Main {
                 };
                 push(view, json!({ "op": "status", "text": msg }))?;
             }
-            Some("import-settings") => {
-                let text = host::read_clipboard()
-                    .ok()
-                    .and_then(|c| c.text)
-                    .unwrap_or_default();
-                let parsed: Option<Value> = serde_json::from_str::<Value>(&text).ok();
-                let raw = parsed
-                    .as_ref()
-                    .and_then(|v| if v.get("settings").is_some() { v.get("settings") } else { Some(v) })
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                if raw.is_null() {
-                    push(view, json!({ "op": "status", "text": "剪贴板里没有可识别的配置 JSON" }))?;
+            Some("store-secret") => {
+                // The value comes straight from a pasted Claude settings.json.
+                // It is written to the OS keychain and never echoed, stored or
+                // logged; only the secret name travels back in the status line.
+                let name = m["name"].as_str().unwrap_or("");
+                let value = m["value"].as_str().unwrap_or("");
+                let text = if !matches!(name, "anthropic-key" | "openai-key") {
+                    "密钥名无效：只支持 anthropic-key / openai-key".to_string()
+                } else if value.is_empty() {
+                    "密钥为空，未写入钥匙串".to_string()
                 } else {
-                    let clean = sanitize_settings(&raw);
-                    match self.write_settings(&clean) {
-                        Ok(()) => push(view, json!({ "op": "settings", "settings": clean }))?,
-                        Err(err) => {
-                            push(view, json!({ "op": "status", "text": format!("导入失败：{err}") }))?
+                    match host::secret_set(name, value) {
+                        Ok(()) => format!("API Key 已写入系统钥匙串（{name}），插件不会读回"),
+                        Err(err) => format!("写入系统钥匙串失败：{}", error_text(&err)),
+                    }
+                };
+                push(view, json!({ "op": "status", "text": text }))?;
+            }
+            Some("import-settings") => {
+                // Hand the clipboard text to the page: both the Claude
+                // settings.json mapping and the AA GUI export live in
+                // settings.js, so one code path recognises either format.
+                match host::read_clipboard() {
+                    Ok(c) => {
+                        let text = c.text.unwrap_or_default();
+                        if text.trim().is_empty() {
+                            push(view, json!({ "op": "status", "text": "剪贴板里没有文本" }))?;
+                        } else if text.len() > 100_000 {
+                            push(view, json!({ "op": "status", "text": "剪贴板内容过长，已忽略" }))?;
+                        } else {
+                            push(view, json!({ "op": "clipboard-json", "text": text }))?;
                         }
+                    }
+                    Err(err) => {
+                        push(view, json!({
+                            "op": "status",
+                            "text": format!("读取剪贴板失败：{}（需 clipboard.read 授权）", error_text(&err))
+                        }))?;
                     }
                 }
             }
@@ -1005,5 +1111,73 @@ mod tests {
         let empty = sanitize_settings(&json!({ "activeId": "missing" }));
         assert_eq!(empty["activeId"], "");
         assert!(active_provider(&empty).is_none());
+    }
+
+    #[test]
+    fn claude_provider_fields_survive_sanitizer_without_the_token() {
+        let incoming = json!({
+            "activeId": "p-claude",
+            "providers": [{
+                "id": "p-claude",
+                "name": "Claude 配置 · 192.168.11.150",
+                "kind": "claude-code",
+                "baseUrl": "http://192.168.11.150:8989/",
+                "model": "deepseek-v4-pro",
+                "authMode": "bearer",
+                "modelMap": {
+                    "sonnet": "deepseek-v4-pro",
+                    "haiku": "deepseek-v4-flash",
+                    "opus": "deepseek-flash",
+                    "reasoning": "deepseek-v4-pro",
+                    "fable": "deepseek-v4-pro",
+                    "injected": "evil"
+                },
+                "secretName": "anthropic-key",
+                "keyHint": "sk-…c1d2",
+                "ANTHROPIC_AUTH_TOKEN": "sk-must-not-be-stored"
+            }],
+            "ANTHROPIC_AUTH_TOKEN": "sk-must-not-be-stored-either"
+        });
+        let clean = sanitize_settings(&incoming);
+        let p = &clean["providers"][0];
+        assert_eq!(p["baseUrl"], "http://192.168.11.150:8989/");
+        assert_eq!(p["authMode"], "bearer");
+        assert_eq!(p["modelMap"]["sonnet"], "deepseek-v4-pro");
+        assert_eq!(p["modelMap"]["haiku"], "deepseek-v4-flash");
+        assert!(p["modelMap"].get("injected").is_none());
+        assert!(p.get("ANTHROPIC_AUTH_TOKEN").is_none());
+        let text = clean.to_string();
+        assert!(!text.contains("sk-must-not-be-stored"));
+
+        // A non-http(s) base URL and an unknown auth mode are dropped.
+        let hostile = sanitize_settings(&json!({
+            "providers": [{ "baseUrl": "javascript:alert(1)", "authMode": "whatever" }]
+        }));
+        assert_eq!(hostile["providers"][0]["baseUrl"], "");
+        assert_eq!(hostile["providers"][0]["authMode"], "");
+    }
+
+    #[test]
+    fn join_base_handles_prefix_trailing_slash_and_v1() {
+        assert_eq!(
+            join_base("http://192.168.11.150:8989/", "/v1/messages"),
+            "http://192.168.11.150:8989/v1/messages"
+        );
+        assert_eq!(
+            join_base("https://api.anthropic.com", "/v1/messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            join_base("https://gateway.example.com/v1", "/v1/chat/completions"),
+            "https://gateway.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            join_base("https://gw.example.com/v1/messages", "/v1/messages"),
+            "https://gw.example.com/v1/messages"
+        );
+        assert_eq!(
+            join_base("https://gw.example.com/openai/", "/v1/chat/completions"),
+            "https://gw.example.com/openai/v1/chat/completions"
+        );
     }
 }

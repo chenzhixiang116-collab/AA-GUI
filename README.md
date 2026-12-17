@@ -33,7 +33,7 @@ cc-gui-oi/
 │   ├── providers.json       # 供应商管理表格（array of object）
 │   └── models.json          # 自定义模型表格
 ├── locales/zh-CN.json       # 清单、设置页标题、选项与能力说明的中文翻译
-├── dist/plugin.wasm         # openidea-plugin build 产出（354.3 KiB，plugin API 1.23）
+├── dist/plugin.wasm         # openidea-plugin build 产出（363.5 KiB，plugin API 1.23）
 └── .gitignore
 ```
 
@@ -43,7 +43,7 @@ cc-gui-oi/
 
 ```sh
 cd cc-gui-oi
-cargo test                    # 6 passed，SDK 自带模拟宿主，不启动 IDE
+cargo test                    # 8 passed，SDK 自带模拟宿主，不启动 IDE
 openidea-plugin build         # cargo build --release --target wasm32-wasip2 → dist/plugin.wasm，然后自动 check
 openidea-plugin check         # 按安装规则校验清单、贡献点、SVG 与组件
 openidea-plugin pack          # 未签名包，本地调试用
@@ -73,15 +73,25 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | 顶部 | 返回箭头 +「设置」、三段 tab（Claude Code / Codex / CLI）、「自定义模型 · 管理模型」入口 |
 | 所有供应商 | 导入 / 导出 / 添加；两张「授权并启用」特殊卡片（使用本地 settings.json、使用 CLI 登录信息） |
 | 供应商卡片 | 图标、名称、Base URL / 密钥提示 / 模型 / 备注、`▶ 启用`、`⇄ 切换`、编辑、删除；启用中的卡片蓝框 +「✓ 使用中」 |
-| 编辑弹窗 | 名称 / 类型 / 分类 / Base URL / 模型 ID / 密钥名称 / 密钥提示 / 备注 / 启用开关，带「测试」 |
+| 编辑弹窗 | 名称 / 类型 / 分类 / Base URL / 模型 ID / 五组模型映射（Fable / Sonnet / Opus / Haiku / 推理）/ 密钥名称 / 密钥提示 / 鉴权方式 / 备注 / 启用开关，带「测试」与可展开的「配置 JSON（Claude settings.json）」 |
 | 模型管理 | 自定义模型卡片列表、增删改、设为默认 |
 | 导入 / 导出 | 粘贴 JSON 或从剪贴板读取 / 复制配置 JSON 到剪贴板 |
 
+**直接导入 Claude 配置 JSON**（对齐开源 CC GUI 的「配置 JSON」区块）：
+
+- 导入弹窗（`导入` 按钮）与编辑弹窗都接受 Claude Code `settings.json` 的 `{"env":{...}}` 形式（裸 env 对象、`ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` 也认）；不是 Claude 配置时按 AA GUI 自己的导出格式处理，互不干扰。
+- 字段映射（`web/settings.js` 的 `parseClaudeConfig`）：
+  - `ANTHROPIC_BASE_URL` → 供应商 `baseUrl`（同时设默认 `authMode = bearer`，与 Claude Code 用 `ANTHROPIC_AUTH_TOKEN` 发 `Authorization: Bearer` 的行为一致）
+  - `ANTHROPIC_DEFAULT_SONNET_MODEL` / `OPUS` / `HAIKU` / `FABLE` / `ANTHROPIC_REASONING_MODEL` → 供应商 `modelMap`（`fable/sonnet/opus/haiku/reasoning`），并同步登记到「自定义模型」；`ANTHROPIC_MODEL` 或 Sonnet 映射作为当前主模型
+  - `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）→ **只发送给 Rust 层调用 `host::secret_set("anthropic-key", …)` 写进系统钥匙串**，不进入 `storage`、不写日志、不回显；卡片上只留 `sk-…xxxx` 片段提示。`keyHint` 与 `配置 JSON` 预览里回填的是 `{{secret:anthropic-key}}` 占位符，导出/回显都不会泄露令牌
+- 生成方向（`claudeConfigOf`）：编辑弹窗里的「配置 JSON」按钮会用当前供应商字段生成等价的 `settings.json` 文本（令牌一律写占位符），可「格式化」或「从 JSON 应用」把粘进文本框的 env 映射回上方表单；点「保存」时若文本框已被改动会优先采用它并把其中的令牌送去钥匙串。
+- 同一供应商（同 `baseUrl` + 同 `kind`）重复导入会更新而不是重复添加；模型按 `modelId` 去重。
+
 **配置存在哪**：官方明确 `Custom web settings pages are unsupported; use a plugin view for other custom UI`，且设置值由 IDE 管理、插件无权写入（`host::setting*` 只读）。因此自定义面板的配置走插件自己的 `storage` 能力，键 `aa-gui/settings/v1`；`sanitize_settings()` 先对字段白名单化（限长、限 64 条、`secretName` 只认清单里声明的两个），再 `host::storage::set`。API Key 不进 storage：只记录 `secretName` 与展示片段，密钥本体仍由系统钥匙串经 `{{secret:...}}` 注入请求头。
 
-**与聊天联动**：`send()` 取「启用中」供应商决定 `provider`（`api_provider_of`：kind → claude/openai），`route_api()` 用它的 `model` 覆盖默认模型、用 `secretName` 选请求头；`test-provider` 优先读自定义配置，回退到 IDE 原生表格。`baseUrl` 目前只作展示——`net:` 能力只声明了 `api.anthropic.com` 与 `api.openai.com`，自定义域名需扩展能力后才生效。
+**与聊天联动**：`send()` 取「启用中」供应商决定 `provider`（`api_provider_of`：kind → claude/openai），`route_api()` 用它的 `model` 覆盖默认模型、用 `secretName` 选请求头、用 `baseUrl` 拼出实际请求地址（空则回落官方端点）。自定义 `baseUrl` 的访问权限走**由设置派生**的能力：`net:setting:apiBaseUrl`（HTTPS）与 `net.http:setting:apiBaseUrl`（明文 HTTP，API 1.18）——用户在 IDE 原生设置 **AA GUI › General › API Base URL** 填入同一主机并批准后，该主机（所有端口）才可访问；未批准时 `fetch_stream` 返回 `Denied`，插件回一条可操作的中文错误，说明去哪个设置项填地址。`settings/general.json` 里新增了 `apiBaseUrl`（`when backend = api`）；`apiTimeoutMs` 现在也真的用作 `req.timeout_ms`。鉴权头：OpenAI 或 `authMode = bearer` 用 `Authorization: Bearer {{secret:…}}`，否则 `x-api-key: {{secret:…}}`；自定义网关默认 Bearer，与 Claude Code 的 `ANTHROPIC_AUTH_TOKEN` 行为一致。
 
-消息协议新增：页面 → 插件 `get-settings` / `save-settings` / `import-settings` / `export-settings` / `test-provider`；插件 → 页面 `settings` / `settings-saved` / `status`。
+消息协议新增：页面 → 插件 `get-settings` / `save-settings` / `import-settings` / `export-settings` / `test-provider` / `store-secret`；插件 → 页面 `settings` / `settings-saved` / `clipboard-json` / `status`。
 
 ### B. IDE 原生设置页（保留）
 
@@ -89,13 +99,13 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 
 | 页 | schema | 内容 |
 | --- | --- | --- |
-| `general` | `settings/general.json` | `backend`（segmented）、`provider`（select）、`model`、Streaming、`maxContextFiles`（slider）、`apiTimeoutMs` 与 `cliProgram`（`when` 联动） |
+| `general` | `settings/general.json` | `backend`（segmented）、`provider`（select）、`model`、Streaming、`maxContextFiles`（slider）、`apiBaseUrl` 与 `apiTimeoutMs` / `cliProgram`（`when` 联动） |
 | `providers` | `settings/providers.json` | 供应商表格（`kind` / `baseUrl` / `model` / `enabled` / `useLocalSettings`）、`useCliLogin` |
 | `models` | `settings/models.json` | 自定义模型表格（模型 ID、上下文窗口、默认项） |
 
 表格用 `array` + `items: {type: object, properties: ...}`，`presentation` / `enumOptions` / `when` 是 API 1.21 控件能力。`[[contributes.settings.pages.actions]]` 的 `test-provider` / `import-providers` / `export-providers` 保留给原生页用；`Import` 只校验剪贴板 JSON 并引导到表格（IDE 拥有设置值，插件不能写）。
 
-**还剩的差距（要说实话）**：界面已按原版复刻并在无头浏览器里点通，但尚未在真实 IDE 里目视确认；原版能检测本机 CLI 安装状态、直接读写 `~/.claude/settings.json`，本版的两张特殊卡片目前只切换布尔开关并引导到权限页；`baseUrl` 自定义域名受 `net:` 能力白名单限制。
+**还剩的差距（要说实话）**：界面已按原版复刻并在无头浏览器里点通，但尚未在真实 IDE 里目视确认；原版能检测本机 CLI 安装状态、直接读写 `~/.claude/settings.json`，本版的两张特殊卡片目前只切换布尔开关并引导到权限页；自定义 `baseUrl` 现在能真正发请求，但必须先到 IDE 原生设置 `API Base URL` 填同一主机并批准（能力模型要求，不是插件能绕过的）；令牌导入后只写钥匙串，不做格式预校验（无效令牌要等第一次请求才报错）。
 
 ### 侧边栏图标
 
@@ -118,11 +128,12 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | `open-settings` / `open-permissions` | — | 宿主设置 / 权限页 |
 | `get-settings` | — | 回 `settings`：读取 `aa-gui/settings/v1` 并白名单化 |
 | `save-settings` | `{settings}` | 校验后写插件 storage，回 `settings-saved` |
-| `import-settings` / `export-settings` | — | 剪贴板读 / 写配置 JSON（需 `clipboard`） |
+| `import-settings` / `export-settings` | — | 剪贴板读（回 `clipboard-json` 交页面识别 Claude / AA GUI 格式）/ 写配置 JSON（需 `clipboard` / `clipboard.read`） |
+| `store-secret` | `{name, value}` | 把从 Claude JSON 粘贴来的令牌直接 `host::secret_set` 进系统钥匙串，只回状态文案，不回显 |
 | `test-provider` | `{id}` | 报告启用的供应商与凭据状态，不发网络请求 |
 | `open-diff` / `pty-*` | — | **IDE 页面协议**，宿主直接处理，插件不转发 |
 
-插件 → 页面（`host::post_view_message`）：`delta`、`done`、`error`、`restore`、`session`、`context`、`prompt`、`focus-input`、`status`、`settings`、`settings-saved`。
+插件 → 页面（`host::post_view_message`）：`delta`、`done`、`error`、`restore`、`session`、`context`、`prompt`、`focus-input`、`status`、`settings`、`settings-saved`、`clipboard-json`。
 
 能力被拒时返回 `Error::Denied("<capability>")`，插件不崩溃：`agents` 被拒会把提示词复制进剪贴板（若 `clipboard` 已授权）并回带「去授权」按钮的错误卡片。
 
@@ -143,11 +154,12 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 已验证：
 
 - `plugin.toml`、`settings/*.json`、`locales/zh-CN.json` 格式合法，`web/app.js` 通过 `node --check`；网页 GUI 与流式消息链路用无头浏览器截图确认。
-- Rust API 签名对照 SDK 源码与 WIT 逐条核对；`cargo test` **6 passed, 0 failed**（新增 `sanitize_settings` / `active_provider` 白名单单测）。
+- Rust API 签名对照 SDK 源码与 WIT 逐条核对；`cargo test` **8 passed, 0 failed**（含 `sanitize_settings` / `active_provider` 白名单、Claude 配置的 `modelMap` / `authMode` / `baseUrl` 透传与「令牌不进 storage」、`join_base` 拼接三组新单测）。
+- Claude 配置 JSON 导入：`_dev/check-claude-json.js` 用 Node 断言 `parseClaudeConfig` / `claudeConfigOf`（用户给的 env 样例映射出 1 个供应商 + 3 条去重模型 + 5 组 modelMap，令牌只出现在返回值里、生成的 JSON 只含 `{{secret:anthropic-key}}` 占位符）；无头 Chrome 跑通「导入弹窗粘贴 → 新增供应商并设为当前 → 模型页多出默认模型 → 编辑弹窗的配置 JSON 框不含明文令牌 → 从 JSON 应用第二份配置」全链路，截图确认弹窗布局。
 - 设置面板用无头 Chrome 点通：打开/关闭面板、tab 切换、添加供应商（5→6 张卡片）、启用、模型页、添加模型（2→3 张）、返回；亮/暗主题截图确认布局与 `--openidea-*` 变量一致。
-- `openidea-plugin build` 通过：`dist/plugin.wasm` 354.3 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，9 个能力按风险分级列出，**零 warning**（多页 schema、`presentation` / `when`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
+- `openidea-plugin build` 通过：`dist/plugin.wasm` 363.5 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，12 个能力按风险分级列出（零 High），**零 warning**（多页 schema、`presentation` / `when`、`net:setting:` / `net.http:setting:`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
 - 清单显示名 **AA GUI**（All Agent GUI），`check` 输出 `chenzhixiang116-collab.aa-gui 0.1.0 — AA GUI`；publisher 定为 `chenzhixiang116-collab`，`id` 已随之改为 `chenzhixiang116-collab.aa-gui`，`homepage` 指向公开仓库。
-- 签名打包 `pack --key ... --publisher chenzhixiang116-collab` 产出 `chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang116-collab）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。
+- 签名打包 `pack --key ... --publisher chenzhixiang116-collab` 产出 `chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang116-collab）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。当前开发签名包 `_dev/aa-gui-claude-json-dev.oiplugin` 172.4 KiB，已含设置面板与 Claude JSON 导入。
 - 本机 IDE 为 **OpenIDEA 0.1.60**（`D:\dev\OpenIDEA\openidea.exe`），与 CLI / SDK tag 一致；`openidea-plugin link` 已写入 `%APPDATA%\ai.l0ng.openidea\plugins\links.json`，`links` 可查。
 
 未验证：修复后的侧边栏图标与三页设置在**真实 IDE 里**的显示（需在 **设置 › 插件** 里 _Reload_ 后目视确认）、能力授权对话框的实际交互、消息桥接端到端联通；签名包在**商店里的安装链路**尚未实机验证。市场分发所需的签名包、公开仓库、Release 附件与 registry PR 均已就绪，等维护者审核合并（见「上架」一节）。
@@ -171,15 +183,18 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | `agents` | 路线 A：把一条聊天消息派生为 IDE 原生 Agent 任务，复用权限审批、Diff 与 worktree | 把提示词复制到剪贴板并给出「去授权」提示，不崩溃 |
 | `net:api.anthropic.com` | 路线 B：直连 Anthropic Messages API 拿流式回复 | 走路线 A 或提示切换后端 |
 | `net:api.openai.com` | 路线 B：直连 OpenAI Chat Completions API 拿流式回复 | 同上 |
-| `secrets` | API Key 存进系统钥匙串；请求头用 `{{secret:name}}` 占位符由宿主注入，**插件自身从不读回密钥** | 报错提示先配置密钥 |
+| `net:setting:apiBaseUrl` | 路线 B：调用用户在 IDE 原生设置 `API Base URL` 里填写并批准的网关主机（HTTPS，API 1.18 的设置派生授权；未批准或未填一律拒绝） | 报错并提示到 设置 › 插件 › AA GUI › General 填地址并批准 |
+| `net.http:setting:apiBaseUrl` | 同上，用于用户明确填写的明文 HTTP 网关（如内网 `http://192.168.x.x:端口`）；仅在该设置值经用户确认后生效 | 同上 |
+| `secrets` | API Key 存进系统钥匙串（含从 Claude `settings.json` 导入的 `ANTHROPIC_AUTH_TOKEN`，经 `host::secret_set` 写入）；请求头用 `{{secret:name}}` 占位符由宿主注入，**插件自身从不读回密钥** | 报错提示先配置密钥 |
 | `clipboard` | 「导出供应商配置」把 JSON 复制到剪贴板；`agents` 被拒时兜底复制提示词 | 导出动作提示授权 |
+| `clipboard.read` | 导入时「从剪贴板读取」用户复制好的 Claude `settings.json` 或 AA GUI 配置 JSON（仅在用户点按钮时读） | 提示改用「导入文本」粘贴 |
 | `editor.write` | AI 建议的改动应用到当前编辑器 | 只展示 Diff，不回写 |
 
 **不申请的高风险能力**
 
 `process:claude` / `process:codex`（High，等同于在本机运行任意代码）原本作为路线 C 的占位写进清单，但 `src/lib.rs` 的 `cli` 分支明确返回「尚未实现」。为避免向用户申请用不到的最高风险权限、也避免上架审核时被质疑，v0.1.0 起从 `[capabilities]` 中移除；设置页的 `CLI` 选项保留作占位，选中后会提示切换后端。等路线 C 真正实现时，再随新版本重新声明并说明理由。
 
-所有网络请求只发往清单里列出的两个域名，且仅在 `backend = "api"` 时触发；插件不收集、不上传任何遥测数据。
+所有网络请求只发往清单里列出的域名——官方 `api.anthropic.com` / `api.openai.com`，或用户在 IDE 原生设置 `API Base URL` 中亲自填写并批准的那一个主机（`net:setting:apiBaseUrl` / `net.http:setting:apiBaseUrl`，批准前一律拒绝）——且仅在 `backend = "api"` 时触发；插件不收集、不上传任何遥测数据。
 
 ## 上架 OpenIDEA 插件商店
 
@@ -201,12 +216,12 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | `id` 前缀与 publisher | ✅ publisher `chenzhixiang116-collab`，id `chenzhixiang116-collab.aa-gui`，符合 registry 的 `<publisher>.<name>` 规则 |
 | Ed25519 密钥 + 签名包 | ✅ 已生成签名包（150.3 KiB，**signed by chenzhixiang116-collab**）；私钥存于仓库外 `../_private/`，`.gitignore` 已排除 `*.key` |
 | 公开开源仓库 + 开源许可证文件 | ✅ [chenzhixiang116-collab/AA-GUI](https://github.com/chenzhixiang116-collab/AA-GUI)（public），`LICENSE` 为 MIT，manifest 已写 `license` 与 `homepage` |
-| README 逐条说明高风险能力用途 | ✅ 已补「能力与权限说明」章节，逐条列出 9 个能力的用途与拒绝后的降级，并说明为何不申请 `process:` 能力 |
+| README 逐条说明高风险能力用途 | ✅ 已补「能力与权限说明」章节，逐条列出各能力的用途与拒绝后的降级，并说明为何不申请 `process:` 能力（设置面板后的开发版为 12 个能力、零 High；已发布的 v0.1.0 为 9 个） |
 | 自己的 GitHub Release 附件 + SHA-256 | ✅ [Release v0.1.0](https://github.com/chenzhixiang116-collab/AA-GUI/releases/tag/v0.1.0) 已上传签名包，附件 digest 与条目里的 SHA-256 一致 |
 | `publishers/<publisher>.toml` 与 `plugins/<id>.toml` PR | ✅ 已提交 [l0ng-ai/openidea-plugins#812](https://github.com/l0ng-ai/openidea-plugins/pull/812)，待维护者审核（新 publisher / 新插件需人工 review） |
 | 无混淆/压缩代码 | ✅ 源码与 wasm 均由 `cargo build` 直出 |
 
-**发布产物**（供 registry PR 使用，私钥不入库）——以下是**已发布的 v0.1.0**，不含上面正在开发中的自定义设置面板，后者待新版本发布：
+**发布产物**（供 registry PR 使用，私钥不入库）——以下是**已发布的 v0.1.0**，不含上面正在开发中的自定义设置面板与 Claude 配置 JSON 导入，后两者待新版本（计划 0.1.1 / 0.2.0）发布：
 
 - 公钥（`keygen` 输出）：`7HTSANvX9ULWiK84A2GW1Dy5h1gepY7GjUG+6FH1LT8=`
 - 包：`chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（150.3 KiB）
@@ -218,7 +233,7 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 
 ## 后续
 
-- 阶段 3：`@` 引用与选区的真实上下文权重、`/` 命令的服务端分发、图片粘贴（`clipboard.read`）；如要 100% 复刻原版设置界面，另开一个 web view 设置页。
+- 阶段 3：`@` 引用与选区的真实上下文权重、`/` 命令的服务端分发、图片粘贴（`clipboard.read`）；设置面板与 Claude 配置 JSON 导入已随自定义 web view 设置页落地，待发新版本。
 - 阶段 4：`open_diff` / `open_file_diff` 的 AI 改动审阅、`apply-edit` 的完整编辑数组、AI Commit Message（`vcs.read` / `vcs.write`）。
 - 阶段 5：会话导出、打包签名与发布市场（见上节缺口）。
 - 路线 C：本机 CLI（PTY 协议）目前只在设置里占位，代码明确返回未实现；因此 v0.1.0 不申请 `process:` 能力，待实现后随新版本声明。

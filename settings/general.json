@@ -59,6 +59,14 @@
       "default": 30000,
       "when": { "key": "backend", "equals": "api" }
     },
+    "apiBaseUrl": {
+      "type": "string",
+      "title": "API Base URL (custom gateway)",
+      "description": "Optional. Approve this host here to let the API backend call it; a provider's own Base URL must use the same host. Leave empty for the official Anthropic / OpenAI endpoints.",
+      "group": "Engine",
+      "default": "",
+      "when": { "key": "backend", "equals": "api" }
+    },
     "cliProgram": {
       "type": "string",
       "title": "CLI program",

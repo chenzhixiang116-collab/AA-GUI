@@ -20,8 +20,11 @@ optional = [
   "agents",
   "net:api.anthropic.com",
   "net:api.openai.com",
+  "net:setting:apiBaseUrl",
+  "net.http:setting:apiBaseUrl",
   "secrets",
   "clipboard",
+  "clipboard.read",
   "editor.write",
 ]
 
@@ -32,8 +35,11 @@ optional = [
 "agents" = "Turn a chat message into a native Agent task so permissions, Diff and worktrees are reused."
 "net:api.anthropic.com" = "Send messages to the Anthropic API and receive streamed replies."
 "net:api.openai.com" = "Send messages to the OpenAI API and receive streamed replies."
+"net:setting:apiBaseUrl" = "Call the API gateway host the user approved in the API Base URL setting over HTTPS."
+"net.http:setting:apiBaseUrl" = "Call the API gateway host the user approved in the API Base URL setting over plain HTTP."
 "secrets" = "Store the API key in the OS keychain; the plugin never reads it back."
 "clipboard" = "Copy a prompt when the Agent capability was refused."
+"clipboard.read" = "Read a pasted Claude settings.json or AA GUI config JSON from the clipboard when the user asks to import."
 "editor.write" = "Apply AI-suggested edits into the focused editor."
 
 [[contributes.views]]
