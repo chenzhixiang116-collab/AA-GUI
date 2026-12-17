@@ -492,3 +492,93 @@ fn coding_write_without_the_project_write_grant_asks_for_it_and_writes_nothing()
     assert!(ctx.project().unwrap().read_file("src/new.rs").is_err(), "nothing was written");
     assert!(mock.tasks().iter().all(|t| t.ended), "the task is closed on the denied path");
 }
+
+#[test]
+fn plain_fenced_commands_are_executed_instead_of_shown_as_the_answer() {
+    // Exactly what the IDE screenshot showed: two untagged code fences with
+    // `search` / `list` commands. They must become tool calls, not a reply.
+    let mock = install("deepseek-v4-flash", true);
+    mock.add_file(
+        "src/main/java/CommonController.java",
+        "public class CommonController {}\n",
+    );
+    let round = std::cell::Cell::new(0u32);
+    mock.on_fetch(move |_| {
+        let n = round.get();
+        round.set(n + 1);
+        let text = match n {
+            0 => "```\nsearch CommonController\n```\n```\nlist **/CommonController.java\n```",
+            1 => "```aa-gui\nwrite src/main/java/CommonController.java\npublic class CommonController {\n  @Test void t() {}\n}\n```",
+            _ => "已在 CommonController 里加了一个测试方法。",
+        };
+        Ok(json_answer(text))
+    });
+
+    let mut main = Main::default();
+    main.activate(&Context::default()).unwrap();
+    send(&mut main, &mock, "CommonController写一个测试方法到这里");
+
+    assert_eq!(mock.requests().len(), 3);
+    let ctx = mock.invocation();
+    assert!(ctx
+        .project()
+        .unwrap()
+        .read_file("src/main/java/CommonController.java")
+        .unwrap()
+        .contains("@Test void t()"));
+
+    let ops = view_ops(&mock);
+    let shown = deltas(&ops);
+    assert!(shown.contains("搜索 `CommonController`"), "{shown}");
+    assert!(shown.contains("列出 `**/CommonController.java`"), "{shown}");
+    assert!(shown.contains("已写入 `src/main/java/CommonController.java`"), "{shown}");
+    assert!(shown.contains("已在 CommonController 里加了一个测试方法"), "{shown}");
+    assert!(!shown.contains("```"), "no code fences leak into the bubble: {shown}");
+    assert!(!shown.contains("search CommonController"), "{shown}");
+    assert!(ops.iter().any(|m| m["op"] == "done"));
+    assert!(!ops.iter().any(|m| m["op"] == "error"), "{ops:?}");
+    assert!(mock.agent_tasks().is_empty());
+}
+
+#[test]
+fn bare_command_text_gets_a_format_repair_round() {
+    let mock = install("deepseek-v4-flash", true);
+    mock.add_file("a.rs", "fn a() {}\n");
+    let round = std::cell::Cell::new(0u32);
+    mock.on_fetch(move |req| {
+        let n = round.get();
+        round.set(n + 1);
+        let body: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+        let text = match n {
+            0 => "read a.rs\nsearch fn a",
+            1 => {
+                let msgs = body["messages"].as_array().unwrap();
+                assert!(msgs.len() >= 3, "the bad turn plus a corrective user message: {msgs:?}");
+                let repair = msgs[msgs.len() - 1]["content"].as_str().unwrap();
+                assert!(repair.contains("aa-gui"), "asks for the right fence: {repair}");
+                "```aa-gui\nread a.rs\n```"
+            }
+            _ => "已读 a.rs，没有需要改的地方。",
+        };
+        Ok(json_answer(text))
+    });
+
+    let mut main = Main::default();
+    main.activate(&Context::default()).unwrap();
+    send(&mut main, &mock, "看看 a.rs");
+
+    assert_eq!(mock.requests().len(), 3);
+    let ops = view_ops(&mock);
+    let statuses: Vec<String> = ops
+        .iter()
+        .filter(|m| m["op"] == "status")
+        .filter_map(|m| m["text"].as_str().map(str::to_string))
+        .collect();
+    assert!(statuses.iter().any(|s| s.contains("格式") && s.contains("重试")), "{statuses:?}");
+    let shown = deltas(&ops);
+    assert!(!shown.contains("read a.rs"), "raw commands are never the answer: {shown}");
+    assert!(shown.contains("已读取 `a.rs`"), "{shown}");
+    assert!(shown.contains("已读 a.rs，没有需要改的地方"), "{shown}");
+    assert!(ops.iter().any(|m| m["op"] == "done"));
+    assert!(!ops.iter().any(|m| m["op"] == "error"), "{ops:?}");
+}

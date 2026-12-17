@@ -542,45 +542,146 @@ fn tool_call_from_block(block: &str) -> Option<ToolCall> {
     }
 }
 
+/// A fenced block buffered until its closing fence arrives. Some models drop
+/// the `aa-gui` language tag (or use `tool`), so we decide what to do with the
+/// block only once we can see all of its lines.
+struct Fence {
+    lang: String,
+    open: String,
+    lines: Vec<String>,
+}
+
+/// Keep a block verbatim in the user-visible text (including its fences).
+fn keep_fence(f: &Fence, display: &mut Vec<String>) {
+    display.push(f.open.clone());
+    display.extend(f.lines.iter().cloned());
+    display.push("```".to_string());
+}
+
+fn is_aa_gui_lang(lang: &str) -> bool {
+    matches!(lang, "aa-gui" | "aa_gui" | "aagui" | "aa gui" | "tool" | "tools")
+}
+
+/// Turn a buffered block into tool calls, or leave it visible. `aa-gui` blocks
+/// use "first line = command, rest = write payload"; untagged (plain) blocks
+/// are accepted too, but only when every line is a command (or the first line
+/// is `write` and the rest is its payload) — normal code samples stay intact.
+fn finish_fence(f: &Fence, display: &mut Vec<String>, calls: &mut Vec<ToolCall>) {
+    let aa = is_aa_gui_lang(&f.lang);
+    if !aa && !f.lang.is_empty() {
+        keep_fence(f, display);
+        return;
+    }
+    if aa {
+        // A malformed `aa-gui` block is not user-facing prose: drop it rather
+        // than printing a half-formed command into the chat.
+        if let Some(call) = tool_call_from_block(&f.lines.join("\n")) {
+            calls.push(call);
+        }
+        return;
+    }
+    let meaningful: Vec<&str> = f
+        .lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if meaningful.is_empty() {
+        keep_fence(f, display);
+        return;
+    }
+    let first_cmd = meaningful[0]
+        .splitn(2, char::is_whitespace)
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if first_cmd == "write" {
+        if let Some(call) = tool_call_from_block(&f.lines.join("\n")) {
+            calls.push(call);
+        } else {
+            keep_fence(f, display);
+        }
+        return;
+    }
+    let all_commands = meaningful
+        .iter()
+        .all(|l| tool_call_from_block(l).is_some());
+    if all_commands {
+        for l in &meaningful {
+            if let Some(call) = tool_call_from_block(l) {
+                calls.push(call);
+            }
+        }
+    } else {
+        keep_fence(f, display);
+    }
+}
+
 /// Split a model reply into the text meant for the user and the ```aa-gui
 /// tool blocks. Works with any chat model — no provider-side function calling
 /// needed (the gateway's support for Anthropic tools is unverified). The
 /// content of a block, minus its first command line, is the write payload, so
 /// code inside it is never JSON-escaped.
 fn parse_tool_blocks(reply: &str) -> (String, Vec<ToolCall>) {
-    let mut display: Vec<&str> = Vec::new();
+    let mut display: Vec<String> = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
-    let mut block: Option<Vec<&str>> = None;
+    let mut fence: Option<Fence> = None;
     for line in reply.lines() {
         let t = line.trim();
-        match block.as_mut() {
-            None => {
-                if t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("aa-gui") {
-                    block = Some(Vec::new());
-                } else {
-                    display.push(line);
-                }
+        if let Some(f) = fence.as_mut() {
+            if t.starts_with("```") {
+                finish_fence(f, &mut display, &mut calls);
+                fence = None;
+            } else {
+                f.lines.push(line.to_string());
             }
-            Some(lines) => {
-                if t == "```" {
-                    if let Some(call) = tool_call_from_block(&lines.join("\n")) {
-                        calls.push(call);
-                    }
-                    block = None;
-                } else {
-                    lines.push(line);
-                }
-            }
+        } else if t.starts_with("```") {
+            fence = Some(Fence {
+                lang: t[3..].trim().to_ascii_lowercase(),
+                open: line.to_string(),
+                lines: Vec::new(),
+            });
+        } else {
+            display.push(line.to_string());
         }
     }
-    if let Some(lines) = block {
+    if let Some(f) = fence {
         // Unterminated block (the reply got cut off): keep it visible instead
         // of silently dropping it, and do not execute a half-written write.
-        display.push("```aa-gui");
-        display.extend(lines);
+        display.push(f.open);
+        display.extend(f.lines);
     }
     (display.join("\n").trim().to_string(), calls)
 }
+
+/// A reply made only of bare command lines (often inside plain code fences)
+/// means the model understood the protocol but forgot the format. Detect it so
+/// the loop can ask for a properly tagged block instead of showing raw commands.
+fn looks_like_tool_commands(s: &str) -> bool {
+    let mut found = 0;
+    for line in s.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("```") || t.starts_with("~~~") {
+            continue;
+        }
+        let mut it = t.splitn(2, char::is_whitespace);
+        let cmd = it.next().unwrap_or("").to_ascii_lowercase();
+        if matches!(cmd.as_str(), "read" | "list" | "search" | "write")
+            && it.next().is_some_and(|a| !a.trim().is_empty())
+        {
+            found += 1;
+        } else {
+            return false;
+        }
+    }
+    found > 0
+}
+
+const FORMAT_REPAIR: &str = "你上一轮把工具命令写成了普通文本/普通代码块，没有用语言标记为 aa-gui 的代码块，因此 AA GUI 无法执行。请重新输出，只使用形如：\n\
+```aa-gui\n\
+search 关键词\n\
+```\n\
+或 ```aa-gui 后第一行写 write 路径、其余行为完整文件内容。不要写普通代码块或解释文字，不要只列命令；完成后再输出不带代码块的中文总结。";
 
 fn coding_system_prompt(root: &str, files: &[String]) -> String {
     let listing = if files.is_empty() {
@@ -595,11 +696,19 @@ fn coding_system_prompt(root: &str, files: &[String]) -> String {
 项目文件（相对路径，最多 200 个）：\n\
 {listing}\n\
 \n\
-要调用工具，请在回复里输出一个语言标记为 aa-gui 的代码块，块的第一行写命令：\n\
+要调用工具，必须在回复里输出语言标记为 aa-gui 的代码块，块的第一行写命令：\n\
 - read 路径：读取文件全文。\n\
 - list [glob]：列出匹配 glob 的文件，默认 **/*。\n\
 - search 文本 或 search /正则/：在项目里搜索，返回 路径:行号: 该行内容。\n\
 - write 路径：代码块第一行之后的所有内容会整体写入（覆盖或新建）该文件。\n\
+\n\
+示例（三个反引号后面必须紧跟 aa-gui；不要用普通代码块，也不要把命令写成普通文本）：\n\
+```aa-gui\n\
+list **/CommonController.java\n\
+```\n\
+```aa-gui\n\
+read src/main/java/com/example/CommonController.java\n\
+```\n\
 \n\
 规则：\n\
 1. 改代码前先用 read 或 search 了解真实内容，不要猜。\n\
@@ -1226,6 +1335,7 @@ impl Main {
         let task = host::begin_task("AA GUI: 执行任务", true);
         let mut shown = String::new();
         let mut cancelled = false;
+        let mut repairs = 0u32;
 
         for round in 0..MAX_CODING_ROUNDS {
             if self.cancel_requested || task.is_cancelled() {
@@ -1294,6 +1404,20 @@ impl Main {
                 }
             };
             let (display, calls) = parse_tool_blocks(&reply);
+            // The model sometimes drops the `aa-gui` language tag and writes
+            // the commands in plain code blocks. That text is not a result for
+            // the user: ask once for the right format and keep the loop alive.
+            if calls.is_empty() && looks_like_tool_commands(&display) && repairs < 2
+                && round + 1 < MAX_CODING_ROUNDS
+            {
+                repairs += 1;
+                let note = format!("第 {} 轮：模型用了错误的工具格式，正在要求它按 aa-gui 代码块重试…", round + 1);
+                push(view, json!({ "op": "status", "text": note }))?;
+                messages.push(json!({ "role": "assistant", "content": reply }));
+                messages.push(json!({ "role": "user", "content": FORMAT_REPAIR }));
+                task.report(round as u32, Some(MAX_CODING_ROUNDS as u32), Some(&note));
+                continue;
+            }
             if !display.is_empty() {
                 push(view, json!({ "op": "delta", "text": format!("{display}\n\n") }))?;
                 shown.push_str(&display);
@@ -2105,6 +2229,48 @@ mod tests {
     }
 
     #[test]
+    fn plain_code_fences_with_commands_are_still_executed() {
+        // Seen in the IDE: the model understood the protocol but forgot the
+        // language tag and emitted two plain fenced blocks with one command each.
+        let reply = "```\nsearch CommonController\n```\n\n```\nlist **/CommonController.java\n```";
+        let (display, calls) = parse_tool_blocks(reply);
+        assert_eq!(
+            calls,
+            vec![
+                ToolCall::Search { pattern: "CommonController".into() },
+                ToolCall::List { glob: "**/CommonController.java".into() },
+            ]
+        );
+        assert!(display.is_empty(), "commands must not be shown as an answer: {display}");
+        assert!(!looks_like_tool_commands(&display));
+
+        // Several commands in one untagged block, and a `tool` language tag.
+        let (display, calls) = parse_tool_blocks("```\nlist src/*\nsearch fn main\n```\n```tool\nread a.rs\n```");
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(display.is_empty(), "{display}");
+
+        // An untagged `write` block keeps its payload verbatim.
+        let (display, calls) = parse_tool_blocks("```\nwrite a.txt\nhello\n  world\n```\n好了");
+        assert_eq!(calls, vec![ToolCall::Write { path: "a.txt".into(), content: "hello\n  world".into() }]);
+        assert_eq!(display, "好了");
+
+        // A real code sample is never mistaken for commands.
+        let (display, calls) = parse_tool_blocks("```java\nclass A {\n  void read() {}\n}\n```");
+        assert!(calls.is_empty());
+        assert!(display.contains("class A"));
+        assert!(!looks_like_tool_commands(&display));
+    }
+
+    #[test]
+    fn bare_command_text_is_detected_for_a_format_repair() {
+        assert!(looks_like_tool_commands("```\nsearch CommonController\n```\n```\nlist **/CommonController.java\n```"));
+        assert!(looks_like_tool_commands("read a.rs\nwrite b.rs"));
+        assert!(!looks_like_tool_commands("已经改好了 CommonController，加了一个测试方法。"));
+        assert!(!looks_like_tool_commands(""));
+        assert!(FORMAT_REPAIR.contains("aa-gui"));
+    }
+
+    #[test]
     fn completion_text_reads_anthropic_and_openai_shapes() {
         let anthropic = br#"{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"hello "},{"type":"text","text":"world"}],"stop_reason":"end_turn"}"#;
         assert_eq!(completion_text("claude", anthropic).unwrap(), "hello world");
@@ -2138,6 +2304,9 @@ mod tests {
         assert!(prompt.contains("read"), "documents read");
         assert!(prompt.contains("write"), "documents write");
         assert!(prompt.contains("不能运行终端命令"), "states the shell limitation");
+        assert!(prompt.contains("示例"), "shows a concrete fence example");
+        assert!(prompt.contains("```aa-gui"), "example uses the aa-gui language tag");
+        assert!(prompt.contains("不要用普通代码块"), "warns about untagged fences");
     }
 
     #[test]
