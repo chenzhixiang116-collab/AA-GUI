@@ -20,9 +20,10 @@ cc-gui-oi/
 ├── Cargo.toml               # cdylib，依赖 openidea-plugin SDK
 ├── src/lib.rs               # Plugin + Views + 消息分发 + 后端路由 + 单测
 ├── web/
-│   ├── index.html           # 聊天面板骨架
+│   ├── index.html           # 聊天面板 + 自定义设置面板骨架
 │   ├── app.js               # 消息协议、渲染、输入交互、预览桥接
-│   └── style.css            # --openidea-* 主题变量
+│   ├── settings.js          # 仿 CC GUI 的供应商/模型管理面板（开发中）
+│   └── style.css            # --openidea-* 主题变量 + 设置面板样式
 ├── icons/
 │   ├── icon.svg             # 插件图标（设置/市场），icon-dark 为暗色变体
 │   ├── icon_dark.svg
@@ -32,7 +33,7 @@ cc-gui-oi/
 │   ├── providers.json       # 供应商管理表格（array of object）
 │   └── models.json          # 自定义模型表格
 ├── locales/zh-CN.json       # 清单、设置页标题、选项与能力说明的中文翻译
-├── dist/plugin.wasm         # openidea-plugin build 产出（333.2 KiB，plugin API 1.23）
+├── dist/plugin.wasm         # openidea-plugin build 产出（354.3 KiB，plugin API 1.23）
 └── .gitignore
 ```
 
@@ -42,7 +43,7 @@ cc-gui-oi/
 
 ```sh
 cd cc-gui-oi
-cargo test                    # 4 passed，SDK 自带模拟宿主，不启动 IDE
+cargo test                    # 6 passed，SDK 自带模拟宿主，不启动 IDE
 openidea-plugin build         # cargo build --release --target wasm32-wasip2 → dist/plugin.wasm，然后自动 check
 openidea-plugin check         # 按安装规则校验清单、贡献点、SVG 与组件
 openidea-plugin pack          # 未签名包，本地调试用
@@ -61,17 +62,40 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 
 ## 设置功能
 
-设置走官方 `[contributes.settings]` 的**多页**形态（API 1.3），三页都在 **设置 › 插件 › AA GUI** 下：
+两套并存，分工明确。
+
+### A. 自定义设置面板（主入口，仿开源 CC GUI）
+
+点顶栏 ⚙️ 或输入 `/settings` 打开——不是 IDE 设置页，而是 AA GUI 自己 web view 里的全屏面板（`web/settings.js`），布局照着开源 CC GUI 的「供应商管理」界面做：
+
+| 区块 | 内容 |
+| --- | --- |
+| 顶部 | 返回箭头 +「设置」、三段 tab（Claude Code / Codex / CLI）、「自定义模型 · 管理模型」入口 |
+| 所有供应商 | 导入 / 导出 / 添加；两张「授权并启用」特殊卡片（使用本地 settings.json、使用 CLI 登录信息） |
+| 供应商卡片 | 图标、名称、Base URL / 密钥提示 / 模型 / 备注、`▶ 启用`、`⇄ 切换`、编辑、删除；启用中的卡片蓝框 +「✓ 使用中」 |
+| 编辑弹窗 | 名称 / 类型 / 分类 / Base URL / 模型 ID / 密钥名称 / 密钥提示 / 备注 / 启用开关，带「测试」 |
+| 模型管理 | 自定义模型卡片列表、增删改、设为默认 |
+| 导入 / 导出 | 粘贴 JSON 或从剪贴板读取 / 复制配置 JSON 到剪贴板 |
+
+**配置存在哪**：官方明确 `Custom web settings pages are unsupported; use a plugin view for other custom UI`，且设置值由 IDE 管理、插件无权写入（`host::setting*` 只读）。因此自定义面板的配置走插件自己的 `storage` 能力，键 `aa-gui/settings/v1`；`sanitize_settings()` 先对字段白名单化（限长、限 64 条、`secretName` 只认清单里声明的两个），再 `host::storage::set`。API Key 不进 storage：只记录 `secretName` 与展示片段，密钥本体仍由系统钥匙串经 `{{secret:...}}` 注入请求头。
+
+**与聊天联动**：`send()` 取「启用中」供应商决定 `provider`（`api_provider_of`：kind → claude/openai），`route_api()` 用它的 `model` 覆盖默认模型、用 `secretName` 选请求头；`test-provider` 优先读自定义配置，回退到 IDE 原生表格。`baseUrl` 目前只作展示——`net:` 能力只声明了 `api.anthropic.com` 与 `api.openai.com`，自定义域名需扩展能力后才生效。
+
+消息协议新增：页面 → 插件 `get-settings` / `save-settings` / `import-settings` / `export-settings` / `test-provider`；插件 → 页面 `settings` / `settings-saved` / `status`。
+
+### B. IDE 原生设置页（保留）
+
+`[contributes.settings]` 多页形态（API 1.3）仍在 **设置 › 插件 › AA GUI** 下，面板右上角「IDE 原生设置」按钮可直达：
 
 | 页 | schema | 内容 |
 | --- | --- | --- |
-| `general` | `settings/general.json` | `backend`（segmented）、`provider`（select）、`model`、 Streaming、`maxContextFiles`（slider）、`apiTimeoutMs` 与 `cliProgram`（用 `when` 按后端联动隐藏） |
-| `providers` | `settings/providers.json` | `providers` 供应商管理表格（`kind` / `baseUrl` / `model` / `enabled` / `useLocalSettings`），`useCliLogin` 凭据开关 |
-| `models` | `settings/models.json` | `customModels` 自定义模型表格（模型 ID、上下文窗口、默认项） |
+| `general` | `settings/general.json` | `backend`（segmented）、`provider`（select）、`model`、Streaming、`maxContextFiles`（slider）、`apiTimeoutMs` 与 `cliProgram`（`when` 联动） |
+| `providers` | `settings/providers.json` | 供应商表格（`kind` / `baseUrl` / `model` / `enabled` / `useLocalSettings`）、`useCliLogin` |
+| `models` | `settings/models.json` | 自定义模型表格（模型 ID、上下文窗口、默认项） |
 
-表格用 `array` + `items: {type: object, properties: ...}`，IDE 提供行内编辑、增删行、Apply/OK/Cancel。`presentation`、`enumOptions`、`when` 是 API 1.21 的控件能力，`^1.21` 已覆盖。`[[contributes.settings.pages.actions]]` 挂了三个动作：`test-provider`、`import-providers`、`export-providers`，都在 `run_command` 里实现；`Export` 把配置 JSON 复制到剪贴板，`Import` 读剪贴板并校验后引导到设置表格（**设置值由 IDE 管理，插件无权写入**），`Test` 只报告配置与凭据状态、不发网络请求。GUI 顶栏的设置按钮现在直接打开 `providers` 页。
+表格用 `array` + `items: {type: object, properties: ...}`，`presentation` / `enumOptions` / `when` 是 API 1.21 控件能力。`[[contributes.settings.pages.actions]]` 的 `test-provider` / `import-providers` / `export-providers` 保留给原生页用；`Import` 只校验剪贴板 JSON 并引导到表格（IDE 拥有设置值，插件不能写）。
 
-**与原版 CC GUI 的差距（要说实话）**：原版截图里那种「供应商管理」是独立窗口里的自定义界面——三段 tab（Claude Code / Codex / CLI）、卡片式供应商列表、导入/导出/添加按钮、蓝色「启用」按钮、「管理模型」入口。官方明确不支持自定义 web 设置页，所以本工程给的是 IDE 原生生成的表格表单，功能等价但视觉与交互不是一回事；供应商的「启用/切换/删除」由表格行的编辑替代，没有一键启停按钮。要 100% 复刻只能另做一个 web view 设置页（新增 `[[contributes.views]]` 或 `dialogs` 贡献点），把配置读写改成插件自管存储，那是阶段 3 的工作量。
+**还剩的差距（要说实话）**：界面已按原版复刻并在无头浏览器里点通，但尚未在真实 IDE 里目视确认；原版能检测本机 CLI 安装状态、直接读写 `~/.claude/settings.json`，本版的两张特殊卡片目前只切换布尔开关并引导到权限页；`baseUrl` 自定义域名受 `net:` 能力白名单限制。
 
 ### 侧边栏图标
 
@@ -92,9 +116,13 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | `ask-selection` | — | 读编辑器选区，回 `prompt` |
 | `apply-edit` | `{edits:[...]}` | `editor.write` 应用改动 |
 | `open-settings` / `open-permissions` | — | 宿主设置 / 权限页 |
+| `get-settings` | — | 回 `settings`：读取 `aa-gui/settings/v1` 并白名单化 |
+| `save-settings` | `{settings}` | 校验后写插件 storage，回 `settings-saved` |
+| `import-settings` / `export-settings` | — | 剪贴板读 / 写配置 JSON（需 `clipboard`） |
+| `test-provider` | `{id}` | 报告启用的供应商与凭据状态，不发网络请求 |
 | `open-diff` / `pty-*` | — | **IDE 页面协议**，宿主直接处理，插件不转发 |
 
-插件 → 页面（`host::post_view_message`）：`delta`、`done`、`error`、`restore`、`session`、`context`、`prompt`、`focus-input`、`status`。
+插件 → 页面（`host::post_view_message`）：`delta`、`done`、`error`、`restore`、`session`、`context`、`prompt`、`focus-input`、`status`、`settings`、`settings-saved`。
 
 能力被拒时返回 `Error::Denied("<capability>")`，插件不崩溃：`agents` 被拒会把提示词复制进剪贴板（若 `clipboard` 已授权）并回带「去授权」按钮的错误卡片。
 
@@ -108,15 +136,16 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 4. **函数名**：`host::post_view_message(view, text)`、`host::start_agent_task(&NewTask { provider, prompt, fork })`、`host::fetch_stream(&HttpRequest)`、`host::setting_string`、`ViewEvent::Message(String)` 均按 SDK 源码核对；`Views::render` 的 viewport 参数是 `Option<Viewport>` 而非 `Option<&Viewport>`。**版本差异**：tag `v0.1.60`（API 1.23）的 SDK 对外只导出 `host::storage::{get,set,delete,keys}`，`storage_get/set` 是其私有 `imp` 模块里的内部函数；`main`（1.24）上才直接导出 `host::storage_get/set`。`Cargo.toml` 锁的是 tag，因此本工程用 `host::storage::get/set`。
 5. **图标路径**：`views.icon` 是「内置图标名或包内 SVG 相对路径」。`ui_points.rs` 会把 `.svg` 结尾的路径 `read_icon` 后存成 `viewIcon/<id>` asset 并 `out.files.push(path)` 收进包，所以放 `icons/` 与放 `web/` 都能打包；本机已装的 12 个插件一律用 `icons/*.svg`，本工程已对齐为 `icons/chat.svg`。
 6. **设置 schema**：按官方 `properties` + 每项必带 `default` 的格式，用 `host::setting*` 读取；`[[contributes.secrets]]` 的密钥只能通过 `{{secret:name}}` 占位符注入请求头。
-7. **设置页的边界**：官方明确写 `Custom web settings pages are unsupported; use a plugin view for other custom UI`。所以设置页只能是 IDE 按 schema 生成的表单/表格，做不到原版 CC GUI 那种带 tab、卡片、蓝色启用按钮的完全自定义界面；要做后者只能另开一个 web view 页面自己画。
+7. **设置页的边界**：官方明确写 `Custom web settings pages are unsupported; use a plugin view for other custom UI`。所以 IDE 设置页只能是按 schema 生成的表单/表格；原版那种带 tab、卡片、蓝色启用按钮的自定义界面，本工程在**插件自己的 web view** 里实现（`web/settings.js`），配置存 `host::storage` 而非 IDE 设置。
 
 ## 已验证 / 未验证
 
 已验证：
 
 - `plugin.toml`、`settings/*.json`、`locales/zh-CN.json` 格式合法，`web/app.js` 通过 `node --check`；网页 GUI 与流式消息链路用无头浏览器截图确认。
-- Rust API 签名对照 SDK 源码与 WIT 逐条核对；`cargo test` **4 passed, 0 failed**（新增设置动作后重跑仍通过）。
-- `openidea-plugin build` 通过：`dist/plugin.wasm` 333.2 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，9 个能力按风险分级列出，**零 warning**（多页 schema、`presentation` / `when`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
+- Rust API 签名对照 SDK 源码与 WIT 逐条核对；`cargo test` **6 passed, 0 failed**（新增 `sanitize_settings` / `active_provider` 白名单单测）。
+- 设置面板用无头 Chrome 点通：打开/关闭面板、tab 切换、添加供应商（5→6 张卡片）、启用、模型页、添加模型（2→3 张）、返回；亮/暗主题截图确认布局与 `--openidea-*` 变量一致。
+- `openidea-plugin build` 通过：`dist/plugin.wasm` 354.3 KiB，`check` 报告组件 **plugin API 1.23**，与宿主 `ENGINE_VERSION = 1.23.0` 一致；6 commands / 2 keymaps / 2 secrets / 1 settings（3 页）/ 1 views 全部识别，9 个能力按风险分级列出，**零 warning**（多页 schema、`presentation` / `when`、`[capabilities.reasons]`、`header = "none"`、三个 SVG 均通过校验）。
 - 清单显示名 **AA GUI**（All Agent GUI），`check` 输出 `chenzhixiang116-collab.aa-gui 0.1.0 — AA GUI`；publisher 定为 `chenzhixiang116-collab`，`id` 已随之改为 `chenzhixiang116-collab.aa-gui`，`homepage` 指向公开仓库。
 - 签名打包 `pack --key ... --publisher chenzhixiang116-collab` 产出 `chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（约 150 KiB，signed by chenzhixiang116-collab）；包内含 `LICENSE` 与 `SIGNATURE.json`，以及 `icons/*.svg` ×3、`settings/*.json` ×3、`locales/zh-CN.json`、`dist/plugin.wasm` 与 `web/*`，解包后的 `check` 同样 `ok`。
 - 本机 IDE 为 **OpenIDEA 0.1.60**（`D:\dev\OpenIDEA\openidea.exe`），与 CLI / SDK tag 一致；`openidea-plugin link` 已写入 `%APPDATA%\ai.l0ng.openidea\plugins\links.json`，`links` 可查。
@@ -177,7 +206,7 @@ IDE 里：**设置 › 插件** 打开一次以加载 `links.json` 的变更 →
 | `publishers/<publisher>.toml` 与 `plugins/<id>.toml` PR | ✅ 已提交 [l0ng-ai/openidea-plugins#812](https://github.com/l0ng-ai/openidea-plugins/pull/812)，待维护者审核（新 publisher / 新插件需人工 review） |
 | 无混淆/压缩代码 | ✅ 源码与 wasm 均由 `cargo build` 直出 |
 
-**发布产物**（供 registry PR 使用，私钥不入库）：
+**发布产物**（供 registry PR 使用，私钥不入库）——以下是**已发布的 v0.1.0**，不含上面正在开发中的自定义设置面板，后者待新版本发布：
 
 - 公钥（`keygen` 输出）：`7HTSANvX9ULWiK84A2GW1Dy5h1gepY7GjUG+6FH1LT8=`
 - 包：`chenzhixiang116-collab.aa-gui-0.1.0.oiplugin`（150.3 KiB）

@@ -20,6 +20,8 @@ use std::collections::HashMap;
 
 const VIEW: &str = "chat";
 const STORAGE_KEY: &str = "cc-gui/sessions/v1";
+const SETTINGS_KEY: &str = "aa-gui/settings/v1";
+const MAX_SETTINGS_ITEMS: usize = 64;
 const MAX_MESSAGES: usize = 100;
 const MAX_FILE_CHARS: usize = 4000;
 const MAX_CONTEXT_FILES: usize = 16;
@@ -177,6 +179,116 @@ fn setting_or(key: &str, default: &str) -> String {
     host::setting_string(key).unwrap_or_else(|| default.to_string())
 }
 
+fn field_str(v: &Value, key: &str, max: usize) -> String {
+    v[key].as_str().unwrap_or("").chars().take(max).collect()
+}
+
+/// The web view cannot be trusted with arbitrary JSON: whitelist every field,
+/// cap string lengths and item counts, and restrict secret names to the two
+/// declared in plugin.toml. This is what actually lands in host::storage.
+fn sanitize_settings(raw: &Value) -> Value {
+    let providers: Vec<Value> = raw["providers"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .take(MAX_SETTINGS_ITEMS)
+                .map(|p| {
+                    let kind = field_str(p, "kind", 40);
+                    let kind = if matches!(kind.as_str(), "claude-code" | "codex" | "cli" | "openai-compatible") {
+                        kind
+                    } else {
+                        "openai-compatible".into()
+                    };
+                    let group = field_str(p, "group", 40);
+                    let group = if matches!(group.as_str(), "claude-code" | "codex" | "cli") {
+                        group
+                    } else {
+                        "claude-code".into()
+                    };
+                    let secret = field_str(p, "secretName", 80);
+                    let secret = if matches!(secret.as_str(), "anthropic-key" | "openai-key") {
+                        secret
+                    } else {
+                        String::new()
+                    };
+                    json!({
+                        "id": field_str(p, "id", 64),
+                        "name": field_str(p, "name", 80),
+                        "kind": kind,
+                        "group": group,
+                        "baseUrl": field_str(p, "baseUrl", 300),
+                        "model": field_str(p, "model", 120),
+                        "secretName": secret,
+                        "keyHint": field_str(p, "keyHint", 80),
+                        "note": field_str(p, "note", 120),
+                        "enabled": p["enabled"].as_bool().unwrap_or(true)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let models: Vec<Value> = raw["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .take(MAX_SETTINGS_ITEMS)
+                .map(|m| {
+                    let provider = field_str(m, "provider", 40);
+                    let provider = if matches!(provider.as_str(), "claude" | "openai" | "other") {
+                        provider
+                    } else {
+                        "other".into()
+                    };
+                    let window = m["contextWindow"].as_u64().unwrap_or(200_000).min(10_000_000);
+                    json!({
+                        "id": field_str(m, "id", 64),
+                        "name": field_str(m, "name", 80),
+                        "provider": provider,
+                        "modelId": field_str(m, "modelId", 120),
+                        "contextWindow": window,
+                        "isDefault": m["isDefault"].as_bool().unwrap_or(false)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let active = field_str(raw, "activeId", 64);
+    let active = if providers.iter().any(|p| p["id"].as_str() == Some(active.as_str())) {
+        active
+    } else {
+        String::new()
+    };
+    let backend = field_str(raw, "backend", 40);
+    let backend = if matches!(backend.as_str(), "agent" | "api" | "cli") { backend } else { "agent".into() };
+    json!({
+        "version": 1,
+        "activeId": active,
+        "useLocalSettings": raw["useLocalSettings"].as_bool().unwrap_or(false),
+        "useCliLogin": raw["useCliLogin"].as_bool().unwrap_or(false),
+        "backend": backend,
+        "providers": providers,
+        "models": models
+    })
+}
+
+fn active_provider(cfg: &Value) -> Option<Value> {
+    let id = cfg["activeId"].as_str()?;
+    cfg["providers"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"].as_str() == Some(id))
+        .cloned()
+}
+
+/// Map a provider configured in the settings panel to the API provider name
+/// used by route_api / route_agent.
+fn api_provider_of(p: &Value) -> &str {
+    match p["kind"].as_str().unwrap_or("claude-code") {
+        "codex" | "openai-compatible" => "openai",
+        _ => "claude",
+    }
+}
+
 /* ------------------------------ plugin ------------------------------ */
 
 impl Main {
@@ -198,6 +310,23 @@ impl Main {
         if let Ok(raw) = serde_json::to_string(&self.store) {
             let _ = host::storage::set(STORAGE_KEY, &raw);
         }
+    }
+
+    /// Custom settings live in the plugin's own storage, not in the IDE-owned
+    /// settings schema (a plugin can read host::setting but never write it).
+    fn settings(&self) -> Value {
+        let raw = host::storage::get(SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or(Value::Null);
+        sanitize_settings(&raw)
+    }
+
+    fn write_settings(&self, raw: &Value) -> Result<(), Error> {
+        let clean = sanitize_settings(raw);
+        let text = serde_json::to_string(&clean).unwrap_or_default();
+        host::storage::set(SETTINGS_KEY, &text)
     }
 
     fn new_session(&mut self) {
@@ -298,13 +427,35 @@ impl Main {
     /// The key never reaches this process: {{secret:...}} is expanded by the
     /// host on the way out.
     fn route_api(&mut self, view: &str, provider: &str, prompt: &str) -> Result<(), Error> {
-        let (url, secret, header, body) = if provider == "openai" {
+        // A provider enabled in the custom settings panel wins over the
+        // IDE-owned setting for model and secret name. baseUrl is display-only:
+        // net: capabilities only allow the two declared hosts.
+        let cfg = self.settings();
+        let active = active_provider(&cfg);
+        let model = active
+            .as_ref()
+            .and_then(|p| p["model"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                setting_or(
+                    "model",
+                    if provider == "openai" { "gpt-4o-mini" } else { "claude-sonnet-4-5" },
+                )
+            });
+        let secret = active
+            .as_ref()
+            .and_then(|p| p["secretName"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                (if provider == "openai" { "openai-key" } else { "anthropic-key" }).to_string()
+            });
+        let (url, body) = if provider == "openai" {
             (
                 "https://api.openai.com/v1/chat/completions",
-                "openai-key",
-                "authorization",
                 json!({
-                    "model": setting_or("model", "gpt-4o-mini"),
+                    "model": model,
                     "stream": true,
                     "messages": [{"role": "user", "content": prompt}]
                 }),
@@ -312,17 +463,16 @@ impl Main {
         } else {
             (
                 "https://api.anthropic.com/v1/messages",
-                "anthropic-key",
-                "x-api-key",
                 json!({
-                    "model": setting_or("model", "claude-sonnet-4-5"),
+                    "model": model,
                     "max_tokens": 2048,
                     "stream": true,
                     "messages": [{"role": "user", "content": prompt}]
                 }),
             )
         };
-        if !host::secret_is_set(secret) {
+        let header = if secret == "openai-key" { "authorization" } else { "x-api-key" };
+        if !host::secret_is_set(&secret) {
             report_error(view, &Error::Denied("secrets".into()));
             return Ok(());
         }
@@ -375,10 +525,18 @@ impl Main {
                     .collect()
             })
             .unwrap_or_default();
-        let provider = m["provider"]
-            .as_str()
+        let cfg = self.settings();
+        let active = active_provider(&cfg);
+        let provider = active
+            .as_ref()
+            .map(api_provider_of)
             .map(str::to_string)
-            .unwrap_or_else(|| setting_or("provider", "claude"));
+            .unwrap_or_else(|| {
+                m["provider"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| setting_or("provider", "claude"))
+            });
         let backend = m["backend"]
             .as_str()
             .map(str::to_string)
@@ -491,19 +649,22 @@ impl Main {
     /// "Test provider": report what is configured and whether credentials are
     /// available, without sending anything over the network.
     fn test_provider(&self) {
-        let rows = self.provider_rows();
+        let cfg = self.settings();
+        let custom = cfg["providers"].as_array().cloned().unwrap_or_default();
+        let rows = if custom.is_empty() { self.provider_rows() } else { custom };
         let active: Vec<&Value> = rows
             .iter()
             .filter(|r| r["enabled"].as_bool().unwrap_or(true))
             .collect();
-        let cli_login = host::setting_bool("useCliLogin").unwrap_or(false);
+        let cli_login = cfg["useCliLogin"].as_bool().unwrap_or(false)
+            || host::setting_bool("useCliLogin").unwrap_or(false);
         let secret_ready =
             host::secret_is_set("anthropic-key") || host::secret_is_set("openai-key") || cli_login;
         if active.is_empty() {
             host::notify(
                 NotificationLevel::Warning,
                 "AA GUI",
-                "没有启用的供应商：请在「设置 › 插件 › AA GUI › Providers」里添加一行",
+                "没有启用的供应商：请在 AA GUI 设置面板里点「添加」",
             );
             return;
         }
@@ -687,6 +848,51 @@ impl Views for Main {
             Some("open-permissions") => {
                 let _ = host::open_permissions();
             }
+            Some("get-settings") => {
+                push(view, json!({ "op": "settings", "settings": self.settings() }))?;
+            }
+            Some("save-settings") => {
+                let raw = m.get("settings").unwrap_or(&Value::Null);
+                match self.write_settings(raw) {
+                    Ok(()) => push(view, json!({ "op": "settings-saved", "message": "配置已保存" }))?,
+                    Err(err) => {
+                        push(view, json!({ "op": "status", "text": format!("保存失败：{err}") }))?
+                    }
+                }
+            }
+            Some("export-settings") => {
+                let text = serde_json::to_string_pretty(&self.settings()).unwrap_or_default();
+                let msg = if host::copy_to_clipboard(&text).is_ok() {
+                    "配置 JSON 已复制到剪贴板"
+                } else {
+                    "复制失败：需要 clipboard 能力，请在插件权限页授权"
+                };
+                push(view, json!({ "op": "status", "text": msg }))?;
+            }
+            Some("import-settings") => {
+                let text = host::read_clipboard()
+                    .ok()
+                    .and_then(|c| c.text)
+                    .unwrap_or_default();
+                let parsed: Option<Value> = serde_json::from_str::<Value>(&text).ok();
+                let raw = parsed
+                    .as_ref()
+                    .and_then(|v| if v.get("settings").is_some() { v.get("settings") } else { Some(v) })
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if raw.is_null() {
+                    push(view, json!({ "op": "status", "text": "剪贴板里没有可识别的配置 JSON" }))?;
+                } else {
+                    let clean = sanitize_settings(&raw);
+                    match self.write_settings(&clean) {
+                        Ok(()) => push(view, json!({ "op": "settings", "settings": clean }))?,
+                        Err(err) => {
+                            push(view, json!({ "op": "status", "text": format!("导入失败：{err}") }))?
+                        }
+                    }
+                }
+            }
+            Some("test-provider") => self.test_provider(),
             // "open-diff", "pty-*", ... are handled by the IDE's page protocol.
             _ => {}
         }
@@ -748,5 +954,56 @@ mod tests {
         });
         let s = msg.to_string();
         assert!(serde_json::from_str::<Value>(&s).is_ok());
+    }
+
+    #[test]
+    fn settings_sanitizer_whitelists_fields_and_secrets() {
+        let incoming = json!({
+            "activeId": "p1",
+            "backend": "rm -rf /",
+            "useCliLogin": true,
+            "inject": "should disappear",
+            "providers": [{
+                "id": "p1",
+                "name": "公司专业账号",
+                "kind": "made-up-kind",
+                "group": "unknown",
+                "secretName": "arbitrary-secret",
+                "keyHint": "sk-abcdef…",
+                "model": "claude-sonnet-4-5",
+                "enabled": true,
+                "apiKey": "sk-must-not-be-stored"
+            }],
+            "models": [{ "id": "m1", "contextWindow": 999999999999u64, "provider": "evil" }]
+        });
+        let clean = sanitize_settings(&incoming);
+        assert_eq!(clean["providers"].as_array().unwrap().len(), 1);
+        let p = &clean["providers"][0];
+        assert_eq!(p["kind"], "openai-compatible");
+        assert_eq!(p["group"], "claude-code");
+        assert_eq!(p["secretName"], "");
+        assert!(p.get("apiKey").is_none());
+        assert_eq!(clean["backend"], "agent");
+        assert!(clean.get("inject").is_none());
+        assert_eq!(clean["models"][0]["provider"], "other");
+        assert_eq!(clean["models"][0]["contextWindow"], 10_000_000);
+        assert_eq!(clean["useCliLogin"], true);
+    }
+
+    #[test]
+    fn active_provider_drives_api_provider() {
+        let cfg = sanitize_settings(&json!({
+            "activeId": "p2",
+            "providers": [
+                { "id": "p1", "kind": "claude-code" },
+                { "id": "p2", "kind": "openai-compatible", "model": "deepseek-chat" }
+            ]
+        }));
+        let active = active_provider(&cfg).unwrap();
+        assert_eq!(active["model"], "deepseek-chat");
+        assert_eq!(api_provider_of(&active), "openai");
+        let empty = sanitize_settings(&json!({ "activeId": "missing" }));
+        assert_eq!(empty["activeId"], "");
+        assert!(active_provider(&empty).is_none());
     }
 }

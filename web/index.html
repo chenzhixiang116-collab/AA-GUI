@@ -9,6 +9,7 @@
 <body>
 <div class="app">
 
+  <div id="chat-view" class="chat-view">
   <header class="toolbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">
@@ -79,7 +80,109 @@
     <div class="status-line" id="status-line" hidden></div>
   </div>
 
+  </div><!-- /chat-view -->
+
+  <section id="settings-view" class="settings-view" hidden>
+    <header class="settings-toolbar">
+      <button class="back-btn" id="btn-settings-back" title="返回" aria-label="返回">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+      </button>
+      <span class="settings-toolbar-title">设置</span>
+      <button class="native-settings-btn" id="btn-native-settings" title="打开 IDE 原生设置页">IDE 原生设置</button>
+    </header>
+
+    <div class="settings-body" id="settings-main">
+      <div class="settings-head">
+        <h1>供应商管理</h1>
+        <p>管理 Claude 和 Codex API 供应商配置，切换不同的 API 服务提供商，以及检测本地 CLI 工具的安装状态</p>
+      </div>
+
+      <div class="seg-tabs" id="provider-tabs">
+        <button class="seg-tab active" data-tab="claude-code" type="button">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3M7 9h3M7 12h6"/></svg>
+          Claude Code
+        </button>
+        <button class="seg-tab" data-tab="codex" type="button">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>
+          Codex
+        </button>
+        <button class="seg-tab" data-tab="cli" type="button">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-6-6-6M12 19h8"/></svg>
+          CLI
+        </button>
+      </div>
+
+      <div class="custom-model-row">
+        <span class="cmr-label">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.3L20 10l-5.8 1.7L12 17l-2.2-5.3L4 10l5.8-1.7L12 3Z"/><path d="M18 16l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2Z"/></svg>
+          自定义模型
+        </span>
+        <button class="outline-btn" id="btn-manage-models" type="button">管理模型</button>
+      </div>
+
+      <div class="section-head">
+        <h2>所有供应商</h2>
+        <div class="section-actions">
+          <button class="outline-btn" id="btn-import" type="button">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M8 11l4 4 4-4M4 19h16"/></svg>
+            导入
+          </button>
+          <button class="outline-btn" id="btn-export" type="button">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M8 8l4-4 4 4M4 19h16"/></svg>
+            导出
+          </button>
+          <button class="primary-btn" id="btn-add-provider" type="button">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            添加
+          </button>
+        </div>
+      </div>
+
+      <div class="special-cards">
+        <div class="special-card">
+          <span class="special-icon">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4v6c0 4.5-3.2 7.3-8 8-4.8-.7-8-3.5-8-8V7l8-4Z"/><path d="M9 12l2 2 4-4"/></svg>
+          </span>
+          <span class="special-text">使用本地 settings.json <span class="info-dot" title="读取项目里已有的 Claude Code / Codex 配置">ⓘ</span></span>
+          <button class="enable-btn" id="btn-local-settings" type="button">▶ 授权并启用</button>
+        </div>
+        <div class="special-card">
+          <span class="special-icon">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h4M7 14h7"/></svg>
+          </span>
+          <span class="special-text">使用 CLI 登录信息 <span class="info-dot" title="复用本机已登录 CLI 的凭据">ⓘ</span></span>
+          <button class="enable-btn" id="btn-cli-login" type="button">▶ 授权并启用</button>
+        </div>
+      </div>
+
+      <div class="provider-list" id="provider-list"></div>
+      <div class="provider-empty" id="provider-empty" hidden>该分类下还没有供应商，点「添加」新建一个。</div>
+      <div class="settings-status" id="settings-status" hidden></div>
+    </div>
+
+    <div class="settings-body" id="settings-models" hidden>
+      <div class="settings-head">
+        <h1>自定义模型</h1>
+        <p>为不同供应商登记模型 ID、上下文窗口与默认模型，聊天时从启用的供应商读取。</p>
+      </div>
+      <div class="section-head">
+        <h2>模型列表</h2>
+        <button class="primary-btn" id="btn-add-model" type="button">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          添加模型
+        </button>
+      </div>
+      <div class="model-list" id="model-list"></div>
+      <div class="settings-status" id="models-status" hidden></div>
+      <button class="outline-btn back-wide" id="btn-models-back" type="button">← 返回供应商管理</button>
+    </div>
+
+    <div class="modal-backdrop" id="modal" hidden>
+      <div class="modal-card" id="modal-card" role="dialog" aria-modal="true"></div>
+    </div>
+  </section>
 </div>
+<script src="./settings.js"></script>
 <script src="./app.js"></script>
 </body>
 </html>

@@ -68,6 +68,21 @@
     var listener = null;
     var snapshot = null;
     var timers = [];
+    // Sample settings so the settings panel can be inspected without the IDE.
+    var settings = {
+      version: 1, activeId: 'p-company', useLocalSettings: false, useCliLogin: false, backend: 'agent',
+      providers: [
+        { id: 'p-cc', name: 'cc', kind: 'claude-code', group: 'claude-code', baseUrl: '', model: '', secretName: '', keyHint: '', note: '', enabled: true },
+        { id: 'p-deepseek', name: 'DeepSeek', kind: 'openai-compatible', group: 'claude-code', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', secretName: '', keyHint: '', note: 'cc-switch', enabled: true },
+        { id: 'p-momi', name: '小米momi', kind: 'openai-compatible', group: 'claude-code', baseUrl: '', model: '', secretName: '', keyHint: '', note: '', enabled: true },
+        { id: 'p-zhipu', name: 'Zhipu GLM', kind: 'openai-compatible', group: 'claude-code', baseUrl: 'https://open.bigmodel.cn', model: 'glm-4.6', secretName: '', keyHint: '', note: 'cc-switch', enabled: true },
+        { id: 'p-company', name: '公司专业账号', kind: 'openai-compatible', group: 'claude-code', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5', secretName: 'anthropic-key', keyHint: 'sk-xuDRMkE1XQ0ndcu…', note: 'cc-switch', enabled: true }
+      ],
+      models: [
+        { id: 'm-1', name: 'Claude Sonnet 4.5', provider: 'claude', modelId: 'claude-sonnet-4-5', contextWindow: 200000, isDefault: true },
+        { id: 'm-2', name: 'DeepSeek Chat', provider: 'other', modelId: 'deepseek-chat', contextWindow: 128000, isDefault: false }
+      ]
+    };
     function emit(obj) {
       if (listener) { try { listener(JSON.stringify(obj)); } catch (e) { /* ignore */ } }
     }
@@ -111,6 +126,22 @@
             later(function () { emit({ op: 'prompt', text: '请解释 src/lib.rs 中 Views::handle 的消息分发逻辑' }); }, 120);
             break;
           case 'open-diff': emit({ op: 'status', text: '预览模式：Diff 由 IDE 的 open-diff 页面协议打开' }); break;
+          case 'get-settings':
+            later(function () { emit({ op: 'settings', settings: settings }); }, 40);
+            break;
+          case 'save-settings':
+            settings = m.settings;
+            later(function () { emit({ op: 'settings-saved', message: '预览模式：配置仅存于内存，刷新即丢失' }); }, 30);
+            break;
+          case 'export-settings':
+            later(function () { emit({ op: 'status', text: '预览模式：导出需 clipboard 能力，由 Rust 层复制到剪贴板' }); }, 40);
+            break;
+          case 'import-settings':
+            later(function () { emit({ op: 'status', text: '预览模式：剪贴板不可用，请用「导入文本」粘贴 JSON' }); }, 40);
+            break;
+          case 'test-provider':
+            later(function () { emit({ op: 'status', text: '预览模式：供应商测试由 Rust 层走 fetch_stream 执行' }); }, 40);
+            break;
           case 'open-settings':
           case 'open-permissions': emit({ op: 'status', text: '预览模式：由插件调用宿主设置 API' }); break;
           default: break;
@@ -298,6 +329,7 @@
   function handleMessage(raw) {
     var m;
     try { m = JSON.parse(raw); } catch (e) { return; }
+    if (window.AAGUISettings && window.AAGUISettings.isOpen()) window.AAGUISettings.onMessage(m);
     switch (m.op) {
       case 'delta':
         if (!currentBubble) {
@@ -413,7 +445,7 @@
     if (/^\/new\b/.test(text)) { newSession(); el.value = ''; autoGrow(); return; }
     if (/^\/clear\b/.test(text)) { state.messages = []; renderAll(); el.value = ''; autoGrow(); return; }
     if (/^\/diff\b/.test(text)) { openDiff(); el.value = ''; autoGrow(); return; }
-    if (/^\/settings\b/.test(text)) { post({ op: 'open-settings' }); el.value = ''; autoGrow(); return; }
+    if (/^\/settings\b/.test(text)) { window.AAGUISettings.open(); el.value = ''; autoGrow(); return; }
     if (/^\/agent\b/.test(text)) { state.backend = 'agent'; renderBackend(); remember(); el.value = ''; autoGrow(); return; }
     if (/^\/explain\b/.test(text)) { text = '解释当前选中的代码'; }
 
@@ -555,7 +587,7 @@
   $('btn-send').onclick = send;
   $('btn-cancel').onclick = function () { post({ op: 'cancel' }); setStreaming(false); };
   $('btn-new').onclick = newSession;
-  $('btn-settings').onclick = function () { post({ op: 'open-settings' }); };
+  $('btn-settings').onclick = function () { window.AAGUISettings.open(); };
   $('btn-selection').onclick = function () { post({ op: 'ask-selection' }); };
   $('btn-diff').onclick = openDiff;
   Array.prototype.forEach.call(document.querySelectorAll('.shortcut'), function (b) {
@@ -574,6 +606,10 @@
   $('mode-tag').textContent = realBridge ? 'IDE' : '预览';
   renderChips();
   renderBackend();
+  window.AAGUISettings.init({ post: post });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && window.AAGUISettings.isOpen()) window.AAGUISettings.close();
+  });
   onMessage(handleMessage);
   post({ op: 'ready' });
 })();
